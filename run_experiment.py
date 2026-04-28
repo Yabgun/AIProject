@@ -29,7 +29,9 @@ Usage:
 import sys
 import os
 import argparse
+import random
 import numpy as np
+import torch
 import matplotlib
 matplotlib.use('Agg')          # non-interactive backend — safe for any environment
 import matplotlib.pyplot as plt
@@ -41,7 +43,12 @@ if _PARENT not in sys.path:
 
 import board_games_fun as bfun
 from tictac_neuro.neural_strategies import Strategy_VNeuro, Strategy_PolicyNeuro
-from tictac_neuro.dqn_train import train_vneuro, train_policy, evaluate_vs_random
+from tictac_neuro.dqn_train import (
+    train_vneuro,
+    train_vneuro_selfplay,
+    train_policy,
+    evaluate_vs_random,
+)
 
 # ---------------------------------------------------------------------------
 # Paths
@@ -54,6 +61,8 @@ os.makedirs(RESULTS_DIR, exist_ok=True)
 
 MODEL_VNEURO = os.path.join(MODELS_DIR, 'strategy_vneuro_5x5.pt')
 MODEL_POLICY = os.path.join(MODELS_DIR, 'strategy_policy_5x5.pt')
+MODEL_SELFPLAY_X = os.path.join(MODELS_DIR, 'strategy_selfplay_x_5x5.pt')
+MODEL_SELFPLAY_O = os.path.join(MODELS_DIR, 'strategy_selfplay_o_5x5.pt')
 
 
 # ---------------------------------------------------------------------------
@@ -66,6 +75,13 @@ def _smooth(values, window=10):
         return values
     kernel = np.ones(window) / window
     return np.convolve(values, kernel, mode='valid')
+
+
+def set_seed(seed: int):
+    """Seed Python, NumPy and PyTorch for reproducible experiments."""
+    random.seed(seed)
+    np.random.seed(seed)
+    torch.manual_seed(seed)
 
 
 def plot_training_history(history: dict, label: str, save_dir: str):
@@ -81,7 +97,7 @@ def plot_training_history(history: dict, label: str, save_dir: str):
     draw    = history['draw']
 
     fig, axes = plt.subplots(1, 2, figsize=(14, 5))
-    fig.suptitle(f'Training History — {label}  (5×5, 4-in-a-row)', fontsize=13)
+    fig.suptitle(f'Training History - {label}  (5x5, 4-in-a-row)', fontsize=13)
 
     # Loss curve
     if loss_x:
@@ -112,7 +128,7 @@ def plot_training_history(history: dict, label: str, save_dir: str):
     fname = os.path.join(save_dir, f'training_{label.replace(" ", "_")}.png')
     plt.savefig(fname, dpi=150)
     plt.close()
-    print(f'[Plot] Saved → {fname}')
+    print(f'[Plot] Saved -> {fname}')
 
 
 def plot_final_comparison(results: dict, save_dir: str):
@@ -145,7 +161,7 @@ def plot_final_comparison(results: dict, save_dir: str):
     fname = os.path.join(save_dir, 'comparison_vs_random.png')
     plt.savefig(fname, dpi=150)
     plt.close()
-    print(f'[Plot] Saved → {fname}')
+    print(f'[Plot] Saved -> {fname}')
 
 
 # ---------------------------------------------------------------------------
@@ -158,21 +174,27 @@ def main():
                         help='Number of training episodes per algorithm (default: 50000)')
     parser.add_argument('--algo',      choices=['dqn', 'policy', 'both'], default='both',
                         help='Which algorithm to train (default: both)')
+    parser.add_argument('--selfplay', action='store_true',
+                        help='Train an additional DQN self-play model and save both sides')
     parser.add_argument('--eval_only', action='store_true',
                         help='Skip training, load saved models and evaluate')
     parser.add_argument('--eval_games', type=int, default=1_000,
                         help='Number of evaluation games (default: 1000)')
+    parser.add_argument('--seed', type=int, default=42,
+                        help='Random seed for reproducible experiments (default: 42)')
     args = parser.parse_args()
+    set_seed(args.seed)
 
-    # ---- Game environment — 5×5 board, 4 in a row to win ----
+    # ---- Game environment - 5x5 board, 4 in a row to win ----
     print("=" * 60)
-    print("  Extended Tic-Tac-Toe — 5×5 board, win: 4 in a row")
+    print("  Extended Tic-Tac-Toe - 5x5 board, win: 4 in a row")
     print("  Reinforcement Learning with Neural Approximation")
     print("=" * 60)
     game = bfun.Tictac_general(5, 5, 4, False)
-    print(f"  Board size : {game.num_of_rows} × {game.num_of_columns}")
+    print(f"  Board size : {game.num_of_rows} x {game.num_of_columns}")
     print(f"  Win stones : {game.num_of_stones}")
     print(f"  State space: ~3^25 = {3**25:,} (too large for Q-table -> need NN)")
+    print(f"  Seed       : {args.seed}")
     print()
 
     eval_results = {}
@@ -191,9 +213,9 @@ def main():
             else:
                 print(f"[WARN] Model not found at {MODEL_VNEURO}. Run without --eval_only first.")
         else:
-            print(f"\n{'─'*60}")
-            print(f"  Training Strategy_VNeuro (DQN) — {args.episodes} episodes")
-            print(f"{'─'*60}")
+            print(f"\n{'-'*60}")
+            print(f"  Training Strategy_VNeuro (DQN) - {args.episodes} episodes")
+            print(f"{'-'*60}")
             strat_v, _, hist_v = train_vneuro(
                 game_object       = game,
                 players_to_train  = (1,),         # train X; O is random
@@ -225,9 +247,9 @@ def main():
             else:
                 print(f"[WARN] Model not found at {MODEL_POLICY}.")
         else:
-            print(f"\n{'─'*60}")
-            print(f"  Training Strategy_PolicyNeuro (REINFORCE) — {args.episodes} episodes")
-            print(f"{'─'*60}")
+            print(f"\n{'-'*60}")
+            print(f"  Training Strategy_PolicyNeuro (REINFORCE) - {args.episodes} episodes")
+            print(f"{'-'*60}")
             strat_p, _, hist_p = train_policy(
                 game_object      = game,
                 players_to_train = (1,),
@@ -246,6 +268,41 @@ def main():
         print(f"  Win={res_p['win_rate']*100:.1f}%  "
               f"Draw={res_p['draw_rate']*100:.1f}%  "
               f"Loss={res_p['loss_rate']*100:.1f}%")
+
+    # ================================================================
+    #  Self-Play DQN
+    # ================================================================
+    if args.selfplay:
+        if args.eval_only:
+            if os.path.exists(MODEL_SELFPLAY_X) and os.path.exists(MODEL_SELFPLAY_O):
+                strat_sp_x = Strategy_VNeuro(game)
+                strat_sp_o = Strategy_VNeuro(game)
+                strat_sp_x.from_file(MODEL_SELFPLAY_X)
+                strat_sp_o.from_file(MODEL_SELFPLAY_O)
+            else:
+                print("[WARN] Self-play models were not found. Run without --eval_only first.")
+                strat_sp_x = strat_sp_o = None
+        else:
+            print(f"\n{'-'*60}")
+            print(f"  Training Self-Play DQN - {args.episodes} episodes")
+            print(f"{'-'*60}")
+            strat_sp_x, strat_sp_o, hist_sp = train_vneuro_selfplay(
+                game_object=game,
+                number_of_games=args.episodes,
+                log_interval=max(1, args.episodes // 50),
+            )
+            strat_sp_x.to_file(MODEL_SELFPLAY_X)
+            strat_sp_o.to_file(MODEL_SELFPLAY_O)
+            plot_training_history(hist_sp, 'VNeuro SelfPlay', RESULTS_DIR)
+
+        if strat_sp_x is not None:
+            print(f"\n  Evaluating Self-Play DQN agent ({args.eval_games} games vs random) ...")
+            res_sp = evaluate_vs_random(game, strat_sp_x, neural_is_player=1,
+                                        number_of_games=args.eval_games)
+            eval_results['DQN (SelfPlay-X)'] = res_sp
+            print(f"  Win={res_sp['win_rate']*100:.1f}%  "
+                  f"Draw={res_sp['draw_rate']*100:.1f}%  "
+                  f"Loss={res_sp['loss_rate']*100:.1f}%")
 
     # ================================================================
     #  Random vs Random baseline

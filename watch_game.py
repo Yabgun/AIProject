@@ -52,7 +52,7 @@ def run_ai_vs_random(game, strategy, interface, speed):
     """DQN / Policy ajanini Random'a karsi gorselde oynat (siz izleyerek seyrediyorsunuz)."""
     random_strat = _RandomStrategy(game)
 
-    # Epsilon sifirla — saf greedy
+    # Disable exploration for visual evaluation.
     if isinstance(strategy, Strategy_VNeuro):
         strategy.epsilon = 0.0
 
@@ -142,7 +142,7 @@ def run_human_vs_ai(game, strategy, interface):
             actions  = game.actions(state, player)
 
             if player == ai_player:
-                # AI hamlesi — otomatik, kisa gecikme ile
+                # AI move with a small delay so the board remains readable.
                 time.sleep(0.4)
                 idx, _ = strategy.choose_action(state, player)
                 if idx is None:
@@ -151,9 +151,9 @@ def run_human_vs_ai(game, strategy, interface):
                 interface.drawXO(actions[idx][0], actions[idx][1], player)
 
             else:
-                # Insan hamlesi — tiklamasini bekle
+                # Wait for the human move.
                 interface.draw_status(player, None,
-                    f"Game {game_count} | SENIN SIRAN (O) — tahtaya tikla")
+                    f"Game {game_count} | SENIN SIRAN (O) - tahtaya tikla")
                 chosen = False
                 while not chosen:
                     for event in pg.event.get():
@@ -191,8 +191,8 @@ def main():
     parser = argparse.ArgumentParser(description='Extended Tic-Tac-Toe Gorsel Oyun')
     parser.add_argument('--mode',  choices=['ai', 'human'], default='ai',
                         help='ai: DQN vs Random izle | human: Sen vs DQN oyna')
-    parser.add_argument('--model', choices=['dqn', 'policy', 'selfplay'], default='selfplay',
-                        help='Hangi egitilmis model kullanilsin (varsayilan: selfplay)')
+    parser.add_argument('--model', choices=['dqn', 'policy', 'selfplay'], default='dqn',
+                        help='Hangi egitilmis model kullanilsin (varsayilan: dqn)')
     parser.add_argument('--speed', type=float, default=0.6,
                         help='AI vs Random modda hamle arasi bekleme suresi sn (varsayilan: 0.6)')
     args = parser.parse_args()
@@ -216,7 +216,7 @@ def main():
         else:
             print(f"[WARN] Self-play model bulunamadi ({MODEL_SELFPLAY_X}).")
             print(f"       Once egitim yapmaniz gerekiyor:")
-            print(f"       python -m tictac_neuro.run_experiment --selfplay")
+            print(f"       python -m tictac_neuro.run_experiment --selfplay --algo dqn")
             # Fallback: normal DQN
             if os.path.exists(MODEL_VNEURO):
                 strategy.from_file(MODEL_VNEURO)
@@ -235,14 +235,14 @@ def main():
 
     print()
     print("=" * 55)
+    model_label = "SelfPlay-DQN" if args.model == 'selfplay' else ("DQN" if args.model == 'dqn' else "PolicyNeuro")
     if args.mode == 'ai':
-        print("  MOD: DQN Ajani (X) vs Rastgele Ajan (O)")
+        print(f"  MOD: {model_label} Ajani (X) vs Rastgele Ajan (O)")
         print("  Hamle arasi bekleme:", args.speed, "saniye")
         print("  Cikis icin: pencereyi kapat veya BACKSPACE")
         print("=" * 55)
         run_ai_vs_random(game, strategy, interface, args.speed)
     else:
-        model_label = "SelfPlay-DQN" if args.model == 'selfplay' else ("DQN" if args.model == 'dqn' else "PolicyNeuro")
         print(f"  MOD: Sen (O) vs {model_label} Ajani (X)")
         print("  Hamle yapmak icin tahtadaki kareye TIKLA")
         print("  Cikis icin pencereyi kapat")

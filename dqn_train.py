@@ -54,6 +54,25 @@ class _RandomStrategy:
         pass
 
 
+def _reward_for_player(game_reward: float, player: int) -> float:
+    """Convert the environment reward to the acting player's perspective."""
+    return float(game_reward if player == 1 else -game_reward)
+
+
+def _maybe_store_pending(strategy, pending, next_state, done, player):
+    """Flush a delayed transition for the same player if one is waiting."""
+    if pending is None or not isinstance(strategy, Strategy_VNeuro):
+        return
+    strategy.set_experience(
+        pending['state'],
+        pending['action_idx'],
+        pending['reward'],
+        next_state,
+        done=done,
+        player=player,
+    )
+
+
 # ---------------------------------------------------------------------------
 # DQN Training — Strategy_VNeuro
 # ---------------------------------------------------------------------------
@@ -110,19 +129,32 @@ def train_vneuro(
         step   = 0
         ep_loss_x = ep_loss_o = 0.0
         ep_steps  = 0
+        pending = {1: None, 2: None}
 
         # ---- Episode rollout ----
         while not done:
             step    += 1
             actions  = game_object.actions(state, player)
             strategy = strategy_x if player == 1 else strategy_o
+            opponent = 3 - player
+            opponent_strategy = strategy_x if opponent == 1 else strategy_o
+
+            # The current state is the player's next decision point, so any
+            # previously delayed transition for this same player can now be closed.
+            if player in players_to_train:
+                _maybe_store_pending(strategy, pending[player], state, False, player)
+                pending[player] = None
 
             action_idx, _ = strategy.choose_action(state, player)
             if action_idx is None:
-                # No valid moves → draw
+                # No valid moves -> draw. The opponent's previous move reaches a
+                # terminal state from its perspective because the game cannot continue.
+                _maybe_store_pending(opponent_strategy, pending[opponent], state, True, opponent)
+                pending[opponent] = None
                 done = True
                 reward = 0
                 next_state = state
+                draw += 1
                 break
 
             next_state, reward = game_object.next_state_and_reward(
@@ -130,16 +162,27 @@ def train_vneuro(
             )
 
             terminal = game_object.end_of_game(reward, step, next_state, action_idx)
+            reward_actor = _reward_for_player(reward, player)
+            reward_opponent = _reward_for_player(reward, opponent)
 
-            # Push experience for the acting player
+            if pending[opponent] is not None:
+                pending[opponent]['reward'] += reward_opponent
+
             if player in players_to_train and isinstance(strategy, Strategy_VNeuro):
-                strategy.set_experience(
-                    state, action_idx, reward, next_state,
-                    done=terminal, player=player
-                )
+                pending[player] = {
+                    'state': np.copy(state),
+                    'action_idx': action_idx,
+                    'reward': reward_actor,
+                }
 
             if terminal:
                 done = True
+                if player in players_to_train:
+                    _maybe_store_pending(strategy, pending[player], next_state, True, player)
+                    pending[player] = None
+                if opponent in players_to_train:
+                    _maybe_store_pending(opponent_strategy, pending[opponent], next_state, True, opponent)
+                    pending[opponent] = None
                 if   reward ==  1: win_x += 1
                 elif reward == -1: win_o += 1
                 else:              draw  += 1
@@ -163,7 +206,7 @@ def train_vneuro(
             print(f"  ep={total:6d}/{number_of_games}  "
                   f"win_x={win_x:5d} win_o={win_o:5d} draw={draw:5d}  "
                   f"loss_x={ep_loss_x/max(ep_steps,1):.4f}  "
-                  f"ε={eps_x:.4f}  "
+                  f"eps={eps_x:.4f}  "
                   f"t={elapsed:.1f}s")
 
             history['episode'].append(total)
@@ -229,17 +272,26 @@ def train_vneuro_selfplay(
         done   = False
         step   = 0
         ep_loss_x = ep_loss_o = 0.0
+        pending = {1: None, 2: None}
 
         while not done:
             step    += 1
             actions  = game_object.actions(state, player)
             strategy = strategy_x if player == 1 else strategy_o
+            opponent = 3 - player
+            opponent_strategy = strategy_x if opponent == 1 else strategy_o
+
+            _maybe_store_pending(strategy, pending[player], state, False, player)
+            pending[player] = None
 
             action_idx, _ = strategy.choose_action(state, player)
             if action_idx is None:
+                _maybe_store_pending(opponent_strategy, pending[opponent], state, True, opponent)
+                pending[opponent] = None
                 done = True
                 reward = 0
                 next_state = state
+                draw += 1
                 break
 
             next_state, reward = game_object.next_state_and_reward(
@@ -247,18 +299,24 @@ def train_vneuro_selfplay(
             )
             terminal = game_object.end_of_game(reward, step, next_state, action_idx)
 
-            # Store experience:
-            #   X sees reward as-is  (+1 win, -1 loss, 0 draw)
-            #   O's reward is FLIPPED (-1 when X wins = O lost = bad for O)
-            if player == 1:
-                strategy_x.set_experience(state, action_idx, reward,
-                                          next_state, done=terminal, player=1)
-            else:
-                strategy_o.set_experience(state, action_idx, -reward,
-                                          next_state, done=terminal, player=2)
+            reward_actor = _reward_for_player(reward, player)
+            reward_opponent = _reward_for_player(reward, opponent)
+
+            if pending[opponent] is not None:
+                pending[opponent]['reward'] += reward_opponent
+
+            pending[player] = {
+                'state': np.copy(state),
+                'action_idx': action_idx,
+                'reward': reward_actor,
+            }
 
             if terminal:
                 done = True
+                _maybe_store_pending(strategy, pending[player], next_state, True, player)
+                pending[player] = None
+                _maybe_store_pending(opponent_strategy, pending[opponent], next_state, True, opponent)
+                pending[opponent] = None
                 if   reward ==  1: win_x += 1
                 elif reward == -1: win_o += 1
                 else:              draw  += 1
@@ -368,7 +426,7 @@ def train_policy(
             if player == 1 and log_prob is not None:
                 traj_x.append((log_prob, entropy, reward))
             elif player == 2 and log_prob is not None:
-                traj_o.append((log_prob, entropy, reward))
+                traj_o.append((log_prob, entropy, -reward))
 
             if terminal:
                 done = True

@@ -84,6 +84,22 @@ def _board_to_tensor(state: np.ndarray) -> torch.Tensor:
     return torch.tensor(encoded.flatten(), dtype=torch.float32)
 
 
+def _canonicalize_state(state: np.ndarray, player: int) -> np.ndarray:
+    """
+    Encode the board from the current player's perspective.
+
+    Player 1 keeps the original encoding. For player 2, marks are swapped so the
+    current player is always represented by channel 1 and the opponent by channel 2.
+    """
+    if player == 1:
+        return state
+
+    canon = np.copy(state)
+    canon[state == 1] = 2
+    canon[state == 2] = 1
+    return canon
+
+
 # ---------------------------------------------------------------------------
 # Strategy_VNeuro — Deep Q-Network (DQN)
 # ---------------------------------------------------------------------------
@@ -136,6 +152,10 @@ class Strategy_VNeuro:
         self._rows = rows
         self._cols = cols
 
+    def _valid_flat_indices(self, state: np.ndarray, player: int):
+        actions = self.game_obj.actions(state, player)
+        return [r * self._cols + c for r, c in actions]
+
     # ------------------------------------------------------------------
     # Public interface (matches Strategy_Qdict)
     # ------------------------------------------------------------------
@@ -153,6 +173,7 @@ class Strategy_VNeuro:
 
         # Build a mask: which flat cell indices are valid moves?
         valid_flat_indices = [r * self._cols + c for r, c in valid_actions]
+        canonical_state = _canonicalize_state(state, player)
 
         if random.random() < self.epsilon:
             # Random exploration
@@ -161,21 +182,15 @@ class Strategy_VNeuro:
             # Greedy: pick the valid action with the highest Q-value
             self.online_net.eval()
             with torch.no_grad():
-                s_tensor = _board_to_tensor(state).unsqueeze(0)   # (1, in_size)
-                q_all    = self.online_net(s_tensor).squeeze(0)    # (n_actions,)
+                s_tensor = _board_to_tensor(canonical_state).unsqueeze(0)
+                q_all = self.online_net(s_tensor).squeeze(0)
 
-            # For player 2 (minimiser) we take the minimum Q
             masked_q = q_all.clone()
-            all_flat  = set(range(self._rows * self._cols))
-            invalid   = all_flat - set(valid_flat_indices)
-            if player == 1:
-                for idx in invalid:
-                    masked_q[idx] = -1e9
-                best_flat = int(torch.argmax(masked_q).item())
-            else:
-                for idx in invalid:
-                    masked_q[idx] = 1e9
-                best_flat = int(torch.argmin(masked_q).item())
+            all_flat = set(range(self._rows * self._cols))
+            invalid = all_flat - set(valid_flat_indices)
+            for idx in invalid:
+                masked_q[idx] = -1e9
+            best_flat = int(torch.argmax(masked_q).item())
 
             chosen_list_idx = valid_flat_indices.index(best_flat)
 
@@ -183,7 +198,7 @@ class Strategy_VNeuro:
         self.online_net.eval()
         with torch.no_grad():
             q_val = self.online_net(
-                _board_to_tensor(state).unsqueeze(0)
+                _board_to_tensor(canonical_state).unsqueeze(0)
             ).squeeze(0)[chosen_flat].item()
 
         return chosen_list_idx, q_val
@@ -201,12 +216,19 @@ class Strategy_VNeuro:
             return
         row, col  = valid_actions[action_list_idx]
         flat_idx  = row * self._cols + col
+        next_valid = torch.zeros(self._rows * self._cols, dtype=torch.bool)
+        for idx in self._valid_flat_indices(state_next, player):
+            next_valid[idx] = True
+
         self.replay_buffer.append(
-            (_board_to_tensor(state),
-             flat_idx,
-             float(reward),
-             _board_to_tensor(state_next),
-             done)
+            (
+                _board_to_tensor(_canonicalize_state(state, player)),
+                flat_idx,
+                float(reward),
+                _board_to_tensor(_canonicalize_state(state_next, player)),
+                done,
+                next_valid,
+            )
         )
 
     def train_step(self) -> float:
@@ -223,13 +245,14 @@ class Strategy_VNeuro:
             return 0.0
 
         batch = random.sample(self.replay_buffer, self.BATCH_SIZE)
-        s_b, a_b, r_b, sn_b, done_b = zip(*batch)
+        s_b, a_b, r_b, sn_b, done_b, next_mask_b = zip(*batch)
 
         s_batch   = torch.stack(s_b)                          # (B, in_size)
         a_batch   = torch.tensor(a_b, dtype=torch.long)       # (B,)
         r_batch   = torch.tensor(r_b, dtype=torch.float32)    # (B,)
         sn_batch  = torch.stack(sn_b)                         # (B, in_size)
         done_batch = torch.tensor(done_b, dtype=torch.float32)# (B,)
+        next_mask_batch = torch.stack(next_mask_b)            # (B, n_actions)
 
         self.online_net.train()
         # Q-values for chosen actions from online network
@@ -237,7 +260,10 @@ class Strategy_VNeuro:
 
         # Bellman target using target network (no grad)
         with torch.no_grad():
-            q_next = self.target_net(sn_batch).max(dim=1).values   # (B,)
+            q_next_all = self.target_net(sn_batch)
+            masked_next = q_next_all.masked_fill(~next_mask_batch, -1e9)
+            q_next = masked_next.max(dim=1).values
+            q_next = torch.where(next_mask_batch.any(dim=1), q_next, torch.zeros_like(q_next))
             q_target = r_batch + self.GAMMA * q_next * (1.0 - done_batch)
 
         loss = self.loss_fn(q_pred, q_target)
@@ -270,7 +296,7 @@ class Strategy_VNeuro:
             'epsilon'           : self.epsilon,
             'step'              : self._step,
         }, filename)
-        print(f"[VNeuro] Model saved → {filename}")
+        print(f"[VNeuro] Model saved -> {filename}")
 
     def from_file(self, filename: str):
         ckpt = torch.load(filename, weights_only=True)
@@ -279,7 +305,7 @@ class Strategy_VNeuro:
         self.optimizer.load_state_dict(ckpt['optimizer_state'])
         self.epsilon = ckpt['epsilon']
         self._step   = ckpt['step']
-        print(f"[VNeuro] Model loaded ← {filename}  (step={self._step}, ε={self.epsilon:.4f})")
+        print(f"[VNeuro] Model loaded <- {filename}  (step={self._step}, eps={self.epsilon:.4f})")
 
     # Compatibility shim so board_game_test() can call it without crash
     def get_Qtable(self, state, player):
@@ -339,9 +365,10 @@ class Strategy_PolicyNeuro:
             return None, 0.0
 
         valid_flat = [r * self._cols + c for r, c in valid_actions]
+        canonical_state = _canonicalize_state(state, player)
 
         self.net.eval()
-        s_tensor = _board_to_tensor(state).unsqueeze(0)
+        s_tensor = _board_to_tensor(canonical_state).unsqueeze(0)
         with torch.no_grad():
             logits = self.net(s_tensor).squeeze(0)   # (n_actions,)
 
@@ -353,11 +380,8 @@ class Strategy_PolicyNeuro:
 
         probs = torch.softmax(masked_logits, dim=0)
 
-        # During inference (no gradient needed), just argmax
-        if player == 1:
-            best_flat = int(torch.argmax(probs).item())
-        else:
-            best_flat = int(torch.argmin(probs).item())   # minimising player picks lowest prob
+        # The board is canonicalized, so greedy inference is always argmax.
+        best_flat = int(torch.argmax(probs).item())
 
         chosen_list_idx = valid_flat.index(best_flat)
         return chosen_list_idx, probs[best_flat].item()
@@ -369,12 +393,13 @@ class Strategy_PolicyNeuro:
         """
         valid_actions = self.game_obj.actions(state, player)
         if len(valid_actions) == 0:
-            return None, None
+            return None, None, None
 
         valid_flat = [r * self._cols + c for r, c in valid_actions]
+        canonical_state = _canonicalize_state(state, player)
 
         self.net.train()
-        s_tensor = _board_to_tensor(state).unsqueeze(0)
+        s_tensor = _board_to_tensor(canonical_state).unsqueeze(0)
         logits   = self.net(s_tensor).squeeze(0)
 
         mask = torch.full((self._rows * self._cols,), -1e9)
@@ -443,13 +468,13 @@ class Strategy_PolicyNeuro:
             'net_state_dict'  : self.net.state_dict(),
             'optimizer_state' : self.optimizer.state_dict(),
         }, filename)
-        print(f"[PolicyNeuro] Model saved → {filename}")
+        print(f"[PolicyNeuro] Model saved -> {filename}")
 
     def from_file(self, filename: str):
         ckpt = torch.load(filename, weights_only=True)
         self.net.load_state_dict(ckpt['net_state_dict'])
         self.optimizer.load_state_dict(ckpt['optimizer_state'])
-        print(f"[PolicyNeuro] Model loaded ← {filename}")
+        print(f"[PolicyNeuro] Model loaded <- {filename}")
 
     def get_Qtable(self, state, player):
         n = len(self.game_obj.actions(state, player))
