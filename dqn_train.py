@@ -1,24 +1,29 @@
 """
 dqn_train.py
 ============
-Training loops for Extended Tic-Tac-Toe (5×5, 4-in-a-row).
+Training loops for Extended Tic-Tac-Toe (5x5, 4-in-a-row).
 
 Provides:
-  train_vneuro(...)       — single-phase DQN training with reward shaping
-  train_curriculum(...)   — 3-phase curriculum training pipeline
-  evaluate_vs_random(...) — benchmark against random agent
+  train_vneuro(...)           — single-phase DQN training with reward shaping
+  train_curriculum(...)       — 5-phase curriculum training pipeline
+  train_tactical_drills(...)  — dedicated tactical drill training
+  evaluate_vs_random(...)     — benchmark against random agent
+  evaluate_vs_heuristic(...)  — benchmark against heuristic agent
 
 Training Pipeline (Curriculum)
 ------------------------------
-Phase 1: vs Random opponent       — learn basic tactics (30 % of episodes)
-Phase 2: Self-play with snapshots — develop advanced strategies (50 %)
-Phase 3: vs Heuristic opponent    — sharpen defensive / tactical play (20 %)
+Phase 1a: vs Random as X         — learn basic tactics as first mover
+Phase 1b: vs Random as O         — learn to respond as second mover
+Phase 2 : Self-play (snapshots)  — develop advanced strategies (alt. X/O)
+Phase 3a: vs Heuristic as X      — sharpen offense against smart opponent
+Phase 3b: vs Heuristic as O      — sharpen defense against smart opponent
+Phase 4 : Tactical Drills        — explicit win/block pattern training
 
-Key training details (from Concept Report):
-  - Double-DQN Bellman target updates
-  - Experience Replay for stable learning
-  - Reward shaping: intermediate bonuses for threats and blocks
-  - Curriculum learning for progressively harder opponents
+Key improvements over v3:
+  - 8-fold board symmetry augmentation (in neural_strategies.py)
+  - Training as BOTH players for adaptive play
+  - Tactical drills for explicit win/block learning
+  - Stronger blocking rewards
 """
 
 import sys
@@ -73,9 +78,6 @@ class _HeuristicStrategy:
       4. Block opponent's growing threats
       5. Prefer centre / near-centre positions
       6. Small randomness to avoid being perfectly predictable
-
-    This gives a decent opponent that the DQN must learn real
-    tactical and defensive play to beat.
     """
 
     def __init__(self, game_obj):
@@ -109,10 +111,7 @@ class _HeuristicStrategy:
         scored.sort(reverse=True)
         return scored[0][1], scored[0][0]
 
-    # -- internals --
-
     def _would_win(self, state, row, col, who):
-        """Check if placing `who` at (row, col) wins the game."""
         test = np.copy(state)
         test[row, col] = who
         for dr, dc in [(0, 1), (1, 0), (1, 1), (1, -1)]:
@@ -130,13 +129,11 @@ class _HeuristicStrategy:
         return False
 
     def _score_move(self, state, row, col, player, opponent):
-        """Rate a move based on threat creation, blocking, and centre proximity."""
         test = np.copy(state)
         test[row, col] = player
         score = 0.0
 
         for dr, dc in [(0, 1), (1, 0), (1, 1), (1, -1)]:
-            # Own-line length through this cell
             count = 1
             r, c = row + dr, col + dc
             while 0 <= r < self._rows and 0 <= c < self._cols \
@@ -147,11 +144,10 @@ class _HeuristicStrategy:
                     and test[r, c] == player:
                 count += 1; r -= dr; c -= dc
             if count == self._win_n - 1:
-                score += 0.50        # strong threat
+                score += 0.50
             elif count == self._win_n - 2:
                 score += 0.10
 
-            # Opponent blocking value
             opp_count = 1
             r, c = row + dr, col + dc
             while 0 <= r < self._rows and 0 <= c < self._cols \
@@ -162,14 +158,11 @@ class _HeuristicStrategy:
                     and state[r, c] == opponent:
                 opp_count += 1; r -= dr; c -= dc
             if opp_count >= self._win_n - 1:
-                score += 0.30       # block strong threat
+                score += 0.30
 
-        # Centre proximity
         cr, cc = self._rows // 2, self._cols // 2
         dist = abs(row - cr) + abs(col - cc)
         score += max(0, 4 - dist) * 0.02
-
-        # Tiny randomness so the agent doesn't memorise a single game
         score += py_random.random() * 0.001
         return score
 
@@ -182,8 +175,8 @@ class _HeuristicStrategy:
 # ---------------------------------------------------------------------------
 
 def _reward_for_player(game_reward: float, player: int) -> float:
-    """Convert the environment reward (+1 X wins / -1 O wins) to the
-    acting player's perspective."""
+    """Convert environment reward (+1 X wins / -1 O wins) to
+    the acting player's perspective."""
     return float(game_reward if player == 1 else -game_reward)
 
 
@@ -202,6 +195,181 @@ def _maybe_store_pending(strategy, pending, next_state, done, player):
 
 
 # ---------------------------------------------------------------------------
+# Tactical Drill Generators
+# ---------------------------------------------------------------------------
+
+def _inject_win_drill(strategy, game_obj, player=1):
+    """
+    Create a position where `player` has (win_n - 1)-in-a-row
+    and must place the final stone to win.  Store as a high-reward
+    terminal experience so the model learns to finish the game.
+    """
+    rows = game_obj.num_of_rows
+    cols = game_obj.num_of_columns
+    win_n = game_obj.num_of_stones
+    opponent = 3 - player
+
+    direction = py_random.choice([(0, 1), (1, 0), (1, 1), (1, -1)])
+    dr, dc = direction
+
+    valid_starts = []
+    for r in range(rows):
+        for c in range(cols):
+            if all(0 <= r + i * dr < rows and 0 <= c + i * dc < cols
+                   for i in range(win_n)):
+                valid_starts.append((r, c))
+    if not valid_starts:
+        return
+
+    sr, sc = py_random.choice(valid_starts)
+    positions = [(sr + i * dr, sc + i * dc) for i in range(win_n)]
+
+    gap = py_random.randint(0, win_n - 1)
+    winning_cell = positions[gap]
+
+    board = np.zeros((rows, cols), dtype=int)
+    for i, (r, c) in enumerate(positions):
+        if i != gap:
+            board[r, c] = player
+
+    # Add random opponent pieces (not on the winning cell)
+    n_opp = py_random.randint(2, 5)
+    empties = [(r, c) for r in range(rows) for c in range(cols)
+               if board[r, c] == 0 and (r, c) != winning_cell]
+    for pos in py_random.sample(empties, min(n_opp, len(empties))):
+        board[pos[0], pos[1]] = opponent
+
+    state_before = board.copy()
+    state_after = board.copy()
+    state_after[winning_cell[0], winning_cell[1]] = player
+
+    actions = game_obj.actions(state_before, player)
+    action_idx = None
+    for i, a in enumerate(actions):
+        if a[0] == winning_cell[0] and a[1] == winning_cell[1]:
+            action_idx = i
+            break
+
+    if action_idx is not None:
+        strategy.set_experience(state_before, action_idx, 1.0,
+                                state_after, done=True, player=player)
+
+
+def _inject_block_drill(strategy, game_obj, player=1):
+    """
+    Create a position where the opponent has (win_n - 1)-in-a-row
+    and `player` must block.  Store as a medium-reward experience
+    to teach defensive awareness.
+    """
+    rows = game_obj.num_of_rows
+    cols = game_obj.num_of_columns
+    win_n = game_obj.num_of_stones
+    opponent = 3 - player
+
+    direction = py_random.choice([(0, 1), (1, 0), (1, 1), (1, -1)])
+    dr, dc = direction
+
+    valid_starts = []
+    for r in range(rows):
+        for c in range(cols):
+            if all(0 <= r + i * dr < rows and 0 <= c + i * dc < cols
+                   for i in range(win_n)):
+                valid_starts.append((r, c))
+    if not valid_starts:
+        return
+
+    sr, sc = py_random.choice(valid_starts)
+    positions = [(sr + i * dr, sc + i * dc) for i in range(win_n)]
+
+    gap = py_random.randint(0, win_n - 1)
+    block_cell = positions[gap]
+
+    board = np.zeros((rows, cols), dtype=int)
+    for i, (r, c) in enumerate(positions):
+        if i != gap:
+            board[r, c] = opponent
+
+    # Add some of the player's own pieces
+    n_own = py_random.randint(1, 3)
+    empties = [(r, c) for r in range(rows) for c in range(cols)
+               if board[r, c] == 0 and (r, c) != block_cell]
+    for pos in py_random.sample(empties, min(n_own, len(empties))):
+        board[pos[0], pos[1]] = player
+
+    state_before = board.copy()
+    state_after = board.copy()
+    state_after[block_cell[0], block_cell[1]] = player
+
+    actions = game_obj.actions(state_before, player)
+    action_idx = None
+    for i, a in enumerate(actions):
+        if a[0] == block_cell[0] and a[1] == block_cell[1]:
+            action_idx = i
+            break
+
+    if action_idx is not None:
+        # Blocking is critical but not as high as winning
+        strategy.set_experience(state_before, action_idx, 0.5,
+                                state_after, done=False, player=player)
+
+
+def _inject_tactical_drills(strategy, game_obj, n_drills=10):
+    """Inject a mix of winning and blocking drill experiences
+    from both player perspectives."""
+    for _ in range(n_drills):
+        player = py_random.choice([1, 2])
+        if py_random.random() < 0.5:
+            _inject_win_drill(strategy, game_obj, player)
+        else:
+            _inject_block_drill(strategy, game_obj, player)
+
+
+# ---------------------------------------------------------------------------
+# Tactical Drill Training Phase (Phase 4)
+# ---------------------------------------------------------------------------
+
+def train_tactical_drills(game_obj, strategy, n_drills=5000,
+                          train_steps_per_drill=2, log_interval=500):
+    """
+    Dedicated tactical drill training phase.
+
+    Generates diverse board positions with clear winning moves or
+    blocking requirements and forces the model to learn the correct
+    action through focused gradient updates.
+
+    Each drill creates an experience (augmented 8x by symmetry),
+    then immediately trains on a mini-batch.
+    """
+    print(f"\n{'='*60}")
+    print(f"  PHASE 4: Tactical Drills  ({n_drills} drills)")
+    print(f"{'='*60}")
+
+    saved_eps = strategy.epsilon
+    strategy.epsilon = 0.01           # near-greedy for tactical precision
+
+    t0 = time.time()
+    for i in range(n_drills):
+        player = py_random.choice([1, 2])
+        if py_random.random() < 0.5:
+            _inject_win_drill(strategy, game_obj, player)
+        else:
+            _inject_block_drill(strategy, game_obj, player)
+
+        for _ in range(train_steps_per_drill):
+            strategy.train_step()
+
+        if (i + 1) % log_interval == 0:
+            elapsed = time.time() - t0
+            print(f"  [Phase4] drill={i+1:5d}/{n_drills}  "
+                  f"loss={strategy._last_loss:.4f}  "
+                  f"t={elapsed:.1f}s")
+
+    strategy.epsilon = saved_eps
+    elapsed = time.time() - t0
+    print(f"\n  [Phase4] Done in {elapsed:.1f}s")
+
+
+# ---------------------------------------------------------------------------
 # Core DQN Training Loop — Strategy_VNeuro
 # ---------------------------------------------------------------------------
 
@@ -214,20 +382,22 @@ def train_vneuro(
     train_steps_per_episode: int = 8,
     log_interval: int = 1_000,
     use_reward_shaping: bool = True,
+    drill_interval: int = 50,
     phase_label: str = "",
 ) -> tuple:
     """
-    Train one player using DQN (Strategy_VNeuro).
+    Train one or both players using DQN (Strategy_VNeuro).
 
     Parameters
     ----------
     game_object            : e.g. Tictac_general(5, 5, 4, False)
     players_to_train       : tuple of player IDs to train (1=X, 2=O)
-    strategy_x / _o        : pre-existing strategy objects (None → create new)
+    strategy_x / _o        : pre-existing strategy objects (None -> create new)
     number_of_games        : total training episodes
     train_steps_per_episode: gradient steps per episode
     log_interval           : print progress every N episodes
     use_reward_shaping     : add intermediate reward bonuses
+    drill_interval         : inject tactical drills every N episodes (0=off)
     phase_label            : label for log messages
 
     Returns
@@ -278,7 +448,7 @@ def train_vneuro(
 
             action_idx, _ = strategy.choose_action(state, player)
             if action_idx is None:
-                # No valid moves → draw
+                # No valid moves -> draw
                 _maybe_store_pending(opponent_strategy,
                                      pending[opponent], state, True, opponent)
                 pending[opponent] = None
@@ -344,6 +514,17 @@ def train_vneuro(
                     and 2 in players_to_train:
                 ep_loss_o += strategy_o.train_step()
 
+        # ---- Periodic tactical drill injection ----
+        if drill_interval > 0 and (ep + 1) % drill_interval == 0:
+            # Find which strategy is the VNeuro being trained
+            train_strat = None
+            if isinstance(strategy_x, Strategy_VNeuro) and 1 in players_to_train:
+                train_strat = strategy_x
+            elif isinstance(strategy_o, Strategy_VNeuro) and 2 in players_to_train:
+                train_strat = strategy_o
+            if train_strat is not None:
+                _inject_tactical_drills(train_strat, game_object, n_drills=5)
+
         # ---- Logging ----
         if (ep + 1) % log_interval == 0:
             total   = ep + 1
@@ -379,7 +560,7 @@ def train_vneuro(
 
 
 # ---------------------------------------------------------------------------
-# 3-Phase Curriculum Training Pipeline
+# 5-Phase Curriculum Training Pipeline
 # ---------------------------------------------------------------------------
 
 def train_curriculum(
@@ -388,30 +569,40 @@ def train_curriculum(
     train_steps_per_episode: int = 8,
     log_interval: int = 1_000,
     selfplay_snapshot_interval: int = 5_000,
+    n_tactical_drills: int = 5_000,
 ) -> tuple:
     """
-    Curriculum training in three progressively harder phases.
+    Curriculum training in five progressively harder phases.
 
-    Phase 1 — vs Random  (30 % of episodes)
-      Learn basic tactics: winning, simple blocking.
+    Phase 1a — vs Random as X  (12.5 % of episodes)
+      Learn basic tactics as the first mover.
 
-    Phase 2 — Self-play  (50 % of episodes)
-      Play against frozen snapshots of the training model.
-      Snapshots are refreshed every ``selfplay_snapshot_interval`` episodes
-      so the opponent gradually improves alongside the learner.
+    Phase 1b — vs Random as O  (12.5 % of episodes)
+      Learn to respond and adapt as the second mover.
 
-    Phase 3 — vs Heuristic  (20 % of episodes)
-      Fine-tune against a rule-based opponent that always wins / blocks
-      when possible and creates threats intentionally.
+    Phase 2 — Self-play with snapshots  (50 % of episodes)
+      Play against frozen snapshots, alternating X/O roles per chunk.
+      Snapshots refreshed every ``selfplay_snapshot_interval`` episodes.
+
+    Phase 3a — vs Heuristic as X  (12.5 % of episodes)
+      Sharpen offensive play against a strong rule-based opponent.
+
+    Phase 3b — vs Heuristic as O  (12.5 % of episodes)
+      Sharpen defensive play and blocking skills.
+
+    Phase 4 — Tactical Drills  (n_tactical_drills, additional)
+      Focused training on specific win/block board positions.
 
     Returns
     -------
     strategy : Strategy_VNeuro  — the trained agent
     all_history : dict          — combined training history
     """
-    ep_p1 = int(total_episodes * 0.30)
-    ep_p2 = int(total_episodes * 0.50)
-    ep_p3 = total_episodes - ep_p1 - ep_p2
+    ep_p1  = int(total_episodes * 0.25)   # split equally for X and O
+    ep_p2  = int(total_episodes * 0.50)
+    ep_p3  = total_episodes - ep_p1 - ep_p2
+    ep_half_p1 = ep_p1 // 2
+    ep_half_p3 = ep_p3 // 2
 
     strategy = Strategy_VNeuro(game_object)
     all_history = {
@@ -428,34 +619,56 @@ def train_curriculum(
                 all_history[key].extend(h[key])
 
     # ==================================================================
-    #  Phase 1 — vs Random
+    #  Phase 1a — vs Random as X (first mover)
     # ==================================================================
     print(f"\n{'='*60}")
-    print(f"  PHASE 1: vs Random  ({ep_p1} episodes)")
+    print(f"  PHASE 1a: vs Random as X  ({ep_half_p1} episodes)")
     print(f"{'='*60}")
     random_opp = _RandomStrategy(game_object)
-    strategy, _, h1 = train_vneuro(
+    strategy, _, h = train_vneuro(
         game_object,
         players_to_train=(1,),
         strategy_x=strategy,
         strategy_o=random_opp,
-        number_of_games=ep_p1,
+        number_of_games=ep_half_p1,
         train_steps_per_episode=train_steps_per_episode,
-        log_interval=max(1, ep_p1 // 20),
+        log_interval=max(1, ep_half_p1 // 10),
         use_reward_shaping=True,
-        phase_label="Phase1",
+        drill_interval=50,
+        phase_label="Phase1a-X",
     )
-    _merge(h1, episode_offset)
-    episode_offset += ep_p1
+    _merge(h, episode_offset)
+    episode_offset += ep_half_p1
 
     # ==================================================================
-    #  Phase 2 — Self-play with periodic snapshots
+    #  Phase 1b — vs Random as O (second mover)
+    # ==================================================================
+    print(f"\n{'='*60}")
+    print(f"  PHASE 1b: vs Random as O  ({ep_half_p1} episodes)")
+    print(f"{'='*60}")
+    random_opp2 = _RandomStrategy(game_object)
+    _, strategy, h = train_vneuro(
+        game_object,
+        players_to_train=(2,),
+        strategy_x=random_opp2,
+        strategy_o=strategy,
+        number_of_games=ep_half_p1,
+        train_steps_per_episode=train_steps_per_episode,
+        log_interval=max(1, ep_half_p1 // 10),
+        use_reward_shaping=True,
+        drill_interval=50,
+        phase_label="Phase1b-O",
+    )
+    _merge(h, episode_offset)
+    episode_offset += ep_half_p1
+
+    # ==================================================================
+    #  Phase 2 — Self-play with periodic snapshots (alternating roles)
     # ==================================================================
     print(f"\n{'='*60}")
     print(f"  PHASE 2: Self-play with snapshots  ({ep_p2} episodes)")
     print(f"{'='*60}")
 
-    # Reduce learning rate slightly for fine-tuning phase
     strategy.set_learning_rate(3e-4)
 
     num_chunks = max(1, ep_p2 // selfplay_snapshot_interval)
@@ -468,46 +681,97 @@ def train_curriculum(
             strategy.online_net.state_dict())
         frozen.target_net.load_state_dict(
             strategy.target_net.state_dict())
-        frozen.epsilon = 0.05         # slight exploration
+        frozen.epsilon = 0.05
 
-        strategy, _, h2 = train_vneuro(
-            game_object,
-            players_to_train=(1,),
-            strategy_x=strategy,
-            strategy_o=frozen,
-            number_of_games=chunk_size,
-            train_steps_per_episode=train_steps_per_episode,
-            log_interval=max(1, chunk_size // 10),
-            use_reward_shaping=True,
-            phase_label=f"Phase2-snap{chunk_idx+1}/{num_chunks}",
-        )
-        _merge(h2, episode_offset)
+        # Alternate roles: even chunks as X, odd chunks as O
+        if chunk_idx % 2 == 0:
+            strategy, _, h = train_vneuro(
+                game_object,
+                players_to_train=(1,),
+                strategy_x=strategy,
+                strategy_o=frozen,
+                number_of_games=chunk_size,
+                train_steps_per_episode=train_steps_per_episode,
+                log_interval=max(1, chunk_size // 5),
+                use_reward_shaping=True,
+                drill_interval=50,
+                phase_label=f"Phase2-snap{chunk_idx+1}/{num_chunks}-X",
+            )
+        else:
+            _, strategy, h = train_vneuro(
+                game_object,
+                players_to_train=(2,),
+                strategy_x=frozen,
+                strategy_o=strategy,
+                number_of_games=chunk_size,
+                train_steps_per_episode=train_steps_per_episode,
+                log_interval=max(1, chunk_size // 5),
+                use_reward_shaping=True,
+                drill_interval=50,
+                phase_label=f"Phase2-snap{chunk_idx+1}/{num_chunks}-O",
+            )
+
+        _merge(h, episode_offset)
         episode_offset += chunk_size
-        print(f"  >> Snapshot {chunk_idx+1}/{num_chunks} updated")
+        print(f"  >> Snapshot {chunk_idx+1}/{num_chunks} updated "
+              f"(role={'X' if chunk_idx % 2 == 0 else 'O'})")
 
     # ==================================================================
-    #  Phase 3 — vs Heuristic
+    #  Phase 3a — vs Heuristic as X
     # ==================================================================
     print(f"\n{'='*60}")
-    print(f"  PHASE 3: vs Heuristic opponent  ({ep_p3} episodes)")
+    print(f"  PHASE 3a: vs Heuristic as X  ({ep_half_p3} episodes)")
     print(f"{'='*60}")
 
-    # Further reduce LR for final polish
     strategy.set_learning_rate(1e-4)
 
     heuristic = _HeuristicStrategy(game_object)
-    strategy, _, h3 = train_vneuro(
+    strategy, _, h = train_vneuro(
         game_object,
         players_to_train=(1,),
         strategy_x=strategy,
         strategy_o=heuristic,
-        number_of_games=ep_p3,
+        number_of_games=ep_half_p3,
         train_steps_per_episode=train_steps_per_episode,
-        log_interval=max(1, ep_p3 // 20),
+        log_interval=max(1, ep_half_p3 // 10),
         use_reward_shaping=True,
-        phase_label="Phase3",
+        drill_interval=50,
+        phase_label="Phase3a-X",
     )
-    _merge(h3, episode_offset)
+    _merge(h, episode_offset)
+    episode_offset += ep_half_p3
+
+    # ==================================================================
+    #  Phase 3b — vs Heuristic as O
+    # ==================================================================
+    print(f"\n{'='*60}")
+    print(f"  PHASE 3b: vs Heuristic as O  ({ep_half_p3} episodes)")
+    print(f"{'='*60}")
+
+    heuristic2 = _HeuristicStrategy(game_object)
+    _, strategy, h = train_vneuro(
+        game_object,
+        players_to_train=(2,),
+        strategy_x=heuristic2,
+        strategy_o=strategy,
+        number_of_games=ep_half_p3,
+        train_steps_per_episode=train_steps_per_episode,
+        log_interval=max(1, ep_half_p3 // 10),
+        use_reward_shaping=True,
+        drill_interval=50,
+        phase_label="Phase3b-O",
+    )
+    _merge(h, episode_offset)
+
+    # ==================================================================
+    #  Phase 4 — Tactical Drills
+    # ==================================================================
+    train_tactical_drills(
+        game_object, strategy,
+        n_drills=n_tactical_drills,
+        train_steps_per_drill=2,
+        log_interval=max(1, n_tactical_drills // 10),
+    )
 
     return strategy, all_history
 
@@ -522,10 +786,7 @@ def evaluate_vs_random(
     neural_is_player: int = 1,
     number_of_games: int = 1_000,
 ) -> dict:
-    """
-    Run test games between the trained strategy and a random baseline.
-    Returns dict with wins, losses, draws, and corresponding rates.
-    """
+    """Run test games between the trained strategy and a random baseline."""
     random_strat = _RandomStrategy(game_object)
 
     if neural_is_player == 1:
@@ -533,7 +794,6 @@ def evaluate_vs_random(
     else:
         strategy_x, strategy_o = random_strat, strategy_neural
 
-    # Disable exploration for evaluation
     saved_eps = None
     if isinstance(strategy_neural, Strategy_VNeuro):
         saved_eps = strategy_neural.epsilon
@@ -592,9 +852,7 @@ def evaluate_vs_heuristic(
     neural_is_player: int = 1,
     number_of_games: int = 1_000,
 ) -> dict:
-    """
-    Run test games between the trained strategy and the heuristic opponent.
-    """
+    """Run test games between the trained strategy and the heuristic opponent."""
     heuristic = _HeuristicStrategy(game_object)
 
     if neural_is_player == 1:

@@ -169,16 +169,16 @@ def compute_shaped_reward(game_obj, state_before: np.ndarray,
 
     Own threat creation
     ~~~~~~~~~~~~~~~~~~~
-    +0.15  created a (win_n − 1)-in-a-row  (one move from winning)
-    +0.02  extended a (win_n − 2)-in-a-row  (building toward a threat)
+    +0.15  created a (win_n - 1)-in-a-row  (one move from winning)
+    +0.03  extended a (win_n - 2)-in-a-row  (building toward a threat)
 
-    Opponent blocking
-    ~~~~~~~~~~~~~~~~~
-    +0.20  blocked an opponent would-be win   (opponent had win_n − 1 + this cell)
-    +0.08  blocked a strong opponent threat   (opponent had win_n − 2 + this cell)
+    Opponent blocking (strengthened for defensive awareness)
+    ~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~~
+    +0.30  blocked an opponent would-be win   (critical defensive move)
+    +0.15  blocked a strong opponent threat   (proactive defense)
 
-    The total bonus is capped at 0.35 so it never overwhelms the
-    terminal ±1.0 reward.
+    The total bonus is capped at 0.45 so it never overwhelms the
+    terminal +/-1.0 reward.
     """
     row, col = action
     rows = game_obj.num_of_rows
@@ -202,7 +202,7 @@ def compute_shaped_reward(game_obj, state_before: np.ndarray,
         if count == win_n - 1:        # e.g. 3-in-a-row for 4-to-win
             bonus += 0.15
         elif count == win_n - 2:      # e.g. 2-in-a-row
-            bonus += 0.02
+            bonus += 0.03
 
     # --- Bonus for blocking opponent threats ---
     # "What if the opponent had played here instead?"
@@ -216,11 +216,64 @@ def compute_shaped_reward(game_obj, state_before: np.ndarray,
             count += 1; r -= dr; c -= dc
 
         if count >= win_n:            # blocked a would-be win
-            bonus += 0.20
+            bonus += 0.30
         elif count >= win_n - 1:      # blocked a strong threat
-            bonus += 0.08
+            bonus += 0.15
 
-    return min(bonus, 0.35)
+    return min(bonus, 0.45)
+
+
+# ---------------------------------------------------------------------------
+# Board Symmetry Augmentation (8-fold: 4 rotations x 2 reflections)
+# ---------------------------------------------------------------------------
+
+def _apply_board_symmetry(state_t, next_state_t, flat_action, next_valid,
+                          rot_k, flip_lr, rows, cols):
+    """
+    Apply one rotation + optional horizontal flip to board tensors,
+    flat action index, and valid-move mask.
+
+    A 5x5 board has 8 symmetries (D4 group). By storing all 8
+    transformed versions of each experience, the model learns that
+    e.g. the top-left corner is equivalent to any other corner.
+    This eliminates the "always starts from the same square" problem.
+
+    Parameters
+    ----------
+    state_t, next_state_t : (3, R, C) tensors
+    flat_action           : int, r * cols + c
+    next_valid            : (R*C,) bool tensor
+    rot_k                 : int 0-3, number of 90-deg CCW rotations
+    flip_lr               : bool, apply left-right flip after rotation
+    rows, cols            : board dimensions
+    """
+    # --- Transform state tensors ---
+    s  = torch.rot90(state_t,      rot_k, dims=(1, 2))
+    sn = torch.rot90(next_state_t, rot_k, dims=(1, 2))
+    if flip_lr:
+        s  = torch.flip(s,  dims=(2,))
+        sn = torch.flip(sn, dims=(2,))
+
+    # --- Transform action ---
+    r, c = divmod(flat_action, cols)
+    for _ in range(rot_k):                         # 90-deg CCW each step
+        r, c = cols - 1 - c, r
+    if flip_lr:
+        c = cols - 1 - c
+    new_action = r * cols + c
+
+    # --- Transform valid-move mask ---
+    new_valid = torch.zeros_like(next_valid)
+    for orig_flat in range(rows * cols):
+        if next_valid[orig_flat]:
+            or_, oc = divmod(orig_flat, cols)
+            for _ in range(rot_k):
+                or_, oc = cols - 1 - oc, or_
+            if flip_lr:
+                oc = cols - 1 - oc
+            new_valid[or_ * cols + oc] = True
+
+    return s, new_action, sn, new_valid
 
 
 # ---------------------------------------------------------------------------
@@ -246,7 +299,7 @@ class Strategy_VNeuro:
     GAMMA            0.99    long-horizon strategic planning
     LR               5e-4    careful learning rate
     BATCH_SIZE       128     stable gradient estimates
-    REPLAY_CAPACITY  100 000 large experience buffer
+    REPLAY_CAPACITY  200 000 large buffer (8x augmentation fills faster)
     EPSILON_DECAY    0.99995 slow exploration decay
     TARGET_UPDATE    200     frequent target network syncs
     """
@@ -255,7 +308,7 @@ class Strategy_VNeuro:
     GAMMA              = 0.99
     LR                 = 5e-4
     BATCH_SIZE         = 128
-    REPLAY_CAPACITY    = 100_000
+    REPLAY_CAPACITY    = 200_000
     EPSILON_START      = 1.0
     EPSILON_END        = 0.02
     EPSILON_DECAY      = 0.99995
@@ -344,11 +397,13 @@ class Strategy_VNeuro:
                        reward: float, state_next: np.ndarray,
                        done: bool = False, player: int = 1):
         """
-        Push one (s, a, r, s', done) transition into the replay buffer.
+        Push (s, a, r, s', done) into the replay buffer with 8-fold
+        symmetry augmentation.
 
-        ``action_list_idx`` is the index into game_obj.actions(state, player).
-        Internally we store the *flat* cell index so the action list is not
-        needed during training.
+        For every transition, all 8 board symmetries (4 rotations x 2
+        reflections) are stored. This teaches the network that the
+        top-left corner is strategically equivalent to any other corner,
+        eliminating the fixed-opening problem.
         """
         valid_actions = self.game_obj.actions(state, player)
         if action_list_idx is None or action_list_idx >= len(valid_actions):
@@ -356,19 +411,24 @@ class Strategy_VNeuro:
         row, col = valid_actions[action_list_idx]
         flat_idx = row * self._cols + col
 
-        # Mask of valid next-state actions (for Q-value masking during training)
+        # Base tensors
+        s_tensor  = _board_to_tensor(_canonicalize_state(state, player))
+        sn_tensor = _board_to_tensor(_canonicalize_state(state_next, player))
+
         next_valid = torch.zeros(self._rows * self._cols, dtype=torch.bool)
         for f in self._valid_flat_indices(state_next, player):
             next_valid[f] = True
 
-        self.replay_buffer.append((
-            _board_to_tensor(_canonicalize_state(state, player)),
-            flat_idx,
-            float(reward),
-            _board_to_tensor(_canonicalize_state(state_next, player)),
-            done,
-            next_valid,
-        ))
+        # Store all 8 symmetries (D4 group: 4 rotations x 2 reflections)
+        for rot_k in range(4):
+            for flip_lr in (False, True):
+                s_sym, a_sym, sn_sym, nv_sym = _apply_board_symmetry(
+                    s_tensor, sn_tensor, flat_idx, next_valid,
+                    rot_k, flip_lr, self._rows, self._cols,
+                )
+                self.replay_buffer.append((
+                    s_sym, a_sym, float(reward), sn_sym, done, nv_sym,
+                ))
 
     def train_step(self) -> float:
         """

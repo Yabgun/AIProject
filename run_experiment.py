@@ -173,6 +173,9 @@ def main():
                         help='Skip training, load saved model and evaluate')
     parser.add_argument('--eval_games', type=int, default=2_000,
                         help='Number of evaluation games (default: 2000)')
+    parser.add_argument('--drills', type=int, default=5_000,
+                        help='Number of tactical drills in Phase 4 '
+                             '(default: 5000)')
     parser.add_argument('--seed', type=int, default=42,
                         help='Random seed (default: 42)')
     args = parser.parse_args()
@@ -182,10 +185,11 @@ def main():
     print("=" * 60)
     print("  EXTENDED TIC-TAC-TOE")
     print("  Reinforcement Learning with Neural Approximation")
-    print("  DQN: CNN + Dueling · Double DQN · Curriculum Training")
+    print("  DQN: CNN + Dueling | Double DQN | Symmetry Augmentation")
+    print("  Curriculum: Random -> Self-play -> Heuristic -> Drills")
     print("=" * 60)
     game = bfun.Tictac_general(5, 5, 4, False)
-    print(f"  Board        : {game.num_of_rows}×{game.num_of_columns}")
+    print(f"  Board        : {game.num_of_rows}x{game.num_of_columns}")
     print(f"  Win condition: {game.num_of_stones} in a row")
     print(f"  State space  : ~3^25 = {3**25:,}")
     print(f"  Seed         : {args.seed}")
@@ -210,6 +214,7 @@ def main():
             total_episodes=args.episodes,
             train_steps_per_episode=8,
             log_interval=max(1, args.episodes // 100),
+            n_tactical_drills=args.drills,
         )
         strat.to_file(MODEL_DQN)
         plot_training_history(history, RESULTS_DIR)
