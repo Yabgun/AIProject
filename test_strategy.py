@@ -179,10 +179,10 @@ def run_tactical_tests(game, strategy):
 
     # ----- Test 6: Block opponent horizontal win -----
     # O at (2,0), (2,1), (2,2) → X must block at (2,3)
-    # Valid turn check: X has 3, O has 3
+    # X pieces scattered (no 3-in-a-row) so blocking is the only tactic
     board = _make_board([
         (2, 0, 2), (2, 1, 2), (2, 2, 2),
-        (0, 0, 1), (0, 1, 1), (0, 2, 1),
+        (0, 0, 1), (1, 1, 1), (4, 4, 1),
     ])
     total += 1
     if _run_tactical_test(game, strategy, board, 1,
@@ -191,10 +191,10 @@ def run_tactical_tests(game, strategy):
 
     # ----- Test 7: Block opponent vertical win -----
     # O at (0,3), (1,3), (2,3) → X must block (3,3)
-    # Valid turn check: X has 3, O has 3
+    # X pieces scattered (no 3-in-a-row) so blocking is the only tactic
     board = _make_board([
         (0, 3, 2), (1, 3, 2), (2, 3, 2),
-        (0, 0, 1), (1, 0, 1), (2, 0, 1),
+        (0, 0, 1), (1, 1, 1), (4, 4, 1),
     ])
     total += 1
     if _run_tactical_test(game, strategy, board, 1,
@@ -228,10 +228,10 @@ def run_tactical_tests(game, strategy):
 
     # ----- Test 10: Block opponent anti-diagonal -----
     # O at (4,0), (3,1), (2,2) → X must block (1,3)
-    # Valid turn check: X has 3, O has 3
+    # X pieces scattered (no 3-in-a-row) so blocking is the only tactic
     board = _make_board([
         (4, 0, 2), (3, 1, 2), (2, 2, 2),
-        (0, 0, 1), (0, 1, 1), (0, 2, 1),
+        (0, 0, 1), (1, 0, 1), (4, 4, 1),
     ])
     total += 1
     if _run_tactical_test(game, strategy, board, 1,

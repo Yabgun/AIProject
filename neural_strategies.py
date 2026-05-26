@@ -353,12 +353,69 @@ class Strategy_VNeuro:
             pg['lr'] = lr
 
     # ------------------------------------------------------------------
+    # Tactical helpers — rule-based win/block detection
+    # ------------------------------------------------------------------
+
+    def _would_win(self, state: np.ndarray, row: int, col: int,
+                   who: int) -> bool:
+        """
+        Check if placing `who` at (row, col) would create a winning line.
+
+        Scans all 4 directions (H, V, \\, /) counting consecutive pieces
+        of `who` through the target cell.  O(4 × board_size) — negligible.
+        """
+        win_n = self.game_obj.num_of_stones
+        for dr, dc in [(0, 1), (1, 0), (1, 1), (1, -1)]:
+            count = 1                                  # the stone we place
+            r, c = row + dr, col + dc
+            while 0 <= r < self._rows and 0 <= c < self._cols \
+                    and state[r, c] == who:
+                count += 1; r += dr; c += dc
+            r, c = row - dr, col - dc
+            while 0 <= r < self._rows and 0 <= c < self._cols \
+                    and state[r, c] == who:
+                count += 1; r -= dr; c -= dc
+            if count >= win_n:
+                return True
+        return False
+
+    def _find_tactical_move(self, state: np.ndarray, player: int,
+                            valid_actions: list):
+        """
+        Rule-based tactical override for immediate win/block detection.
+
+        Priority 1 — Win:   If any move wins the game, take it.
+        Priority 2 — Block: If the opponent would win next turn, block it.
+
+        Returns the action-list index, or None if no tactical move found.
+        This ensures the bot never misses a 1-move win or lets the
+        opponent win when a block is available.
+        """
+        opponent = 3 - player
+
+        # Priority 1: Win immediately
+        for i, (r, c) in enumerate(valid_actions):
+            if self._would_win(state, r, c, player):
+                return i
+
+        # Priority 2: Block opponent's winning move
+        for i, (r, c) in enumerate(valid_actions):
+            if self._would_win(state, r, c, opponent):
+                return i
+
+        return None
+
+    # ------------------------------------------------------------------
     # Public interface
     # ------------------------------------------------------------------
 
     def choose_action(self, state: np.ndarray, player: int):
         """
-        Epsilon-greedy action selection over *valid* actions only.
+        Hybrid action selection: rule-based tactical layer + DQN.
+
+        1. If a winning move exists       → take it  (rule-based)
+        2. If opponent is about to win    → block it (rule-based)
+        3. Otherwise                      → epsilon-greedy DQN
 
         Returns
         -------
@@ -380,8 +437,15 @@ class Strategy_VNeuro:
                 _board_to_tensor(canon).unsqueeze(0)     # (1, 3, R, C)
             ).squeeze(0)                                  # (n_act,)
 
+        # ── Rule-based tactical override ──
+        # Always take a winning move or block opponent's win.
+        # These moves are never wrong, so they bypass exploration.
+        tactical_idx = self._find_tactical_move(state, player, valid_actions)
+        if tactical_idx is not None:
+            return tactical_idx, q_all[valid_flat[tactical_idx]].item()
+
+        # ── Epsilon-greedy neural network selection ──
         if random.random() < self.epsilon:
-            # Random exploration
             idx = random.randint(0, len(valid_actions) - 1)
         else:
             # Greedy: pick valid action with the highest Q-value
