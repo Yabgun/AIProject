@@ -1,25 +1,28 @@
 """
 neural_strategies.py
 ====================
-Extended Tic-Tac-Toe — Neural Approximation Strategies
-Board: 5x5, win condition: 4 in a row (Tictac_general(5, 5, 4, False))
+Extended Tic-Tac-Toe — Neural Approximation Strategy (DQN)
+Board: 5×5, win condition: 4 in a row (Tictac_general(5, 5, 4, False))
 
-Implements:
-  - Strategy_VNeuro   : Deep Q-Network (DQN) — Value-based approach
-  - Strategy_PolicyNeuro : Policy Gradient (REINFORCE) — Policy-based approach
+Implements Strategy_VNeuro:
+  - CNN + Dueling architecture for spatial feature extraction
+  - Double DQN for stable Q-value estimation
+  - Experience Replay with large buffer
+  - Huber loss for robust gradient updates
+  - Reward shaping helpers for richer learning signals
 
-Both classes are designed as drop-in replacements for Strategy_Qdict in
-board_games.py. They share the same public interface:
-  choose_action(state, player) -> (action_no, value)
-  set_experience(state, action, reward, state_next)
-  to_file(filename)
-  from_file(filename)
+Design Decisions:
+  - CNN with 3×3 kernels naturally captures row/column/diagonal patterns
+  - Dueling separates "position quality" (V) from "move quality" (A)
+  - Double DQN: online net selects actions, target net evaluates values
+  - One-hot 3-channel input: [empty, me, opponent] via canonicalization
+  - Canonicalization ensures a single network works for both players
 
-References (Concept Report - March 25, 2026):
+References (Concept Report — March 25, 2026):
   - Bellman Equation for Q-target computation
   - Experience Replay buffer for decorrelated training
   - Adam optimizer for weight updates
-  - MSE loss (Mean Squared Error) between predicted and target Q-values
+  - Huber Loss between predicted and target Q-values
 """
 
 import numpy as np
@@ -31,69 +34,121 @@ from collections import deque
 
 
 # ---------------------------------------------------------------------------
-# Shared MLP backbone used by both strategy classes
+# Weight initialization
 # ---------------------------------------------------------------------------
 
-class _MLPNet(nn.Module):
+def _init_weights(module):
+    """Kaiming (He) initialization for Conv2d and Linear layers."""
+    if isinstance(module, (nn.Conv2d, nn.Linear)):
+        nn.init.kaiming_normal_(module.weight, nonlinearity='relu')
+        if module.bias is not None:
+            nn.init.zeros_(module.bias)
+
+
+# ---------------------------------------------------------------------------
+# CNN + Dueling Network Architecture
+# ---------------------------------------------------------------------------
+
+class _ConvDuelingNet(nn.Module):
     """
-    Multi-Layer Perceptron that maps a flattened board state to output values.
+    Convolutional Dueling Network for board-game Q-value approximation.
 
-    Input  : board_size neurons  (e.g. 25 for 5x5, encoded as 3 channels)
-    Hidden : 256 → 128 → 64 neurons with ReLU activations
-    Output : out_size neurons    (25 Q-values for VNeuro, 25 policy logits for PolicyNeuro)
+    Architecture
+    ------------
+    Input : (batch, 3, rows, cols) — 3-channel one-hot board encoding
+    Conv  : Conv2d(3→32, 3×3, pad=1) → BN → ReLU
+            Conv2d(32→64, 3×3, pad=1) → BN → ReLU
+    FC    : Flatten → Linear(64·R·C → 256) → ReLU → Dropout(0.1)
+                     → Linear(256 → 128)   → ReLU
+    Dueling:
+      Value stream:     Linear(128 → 1)         → V(s)
+      Advantage stream: Linear(128 → n_actions)  → A(s,a)
+      Output: Q(s,a) = V(s) + A(s,a) − mean_a[A(s,·)]
 
-    Input encoding per cell:
-      0 (empty)  → [1, 0, 0]
-      1 (player X) → [0, 1, 0]
-      2 (player O) → [0, 0, 1]
-    Total input size = board_rows * board_cols * 3
+    Why CNN:
+      3×3 kernels naturally detect horizontal, vertical, and diagonal
+      patterns. Two conv layers give a receptive field of 5×5 — covering
+      the entire board.
+
+    Why Dueling:
+      Separates "how good is this position?" from "how much better is
+      this action compared to alternatives?". Critical for board positions
+      where many moves are equally bad/good.
     """
 
-    def __init__(self, board_rows: int, board_cols: int, out_size: int):
+    def __init__(self, board_rows: int, board_cols: int, n_actions: int):
         super().__init__()
-        in_size = board_rows * board_cols * 3   # one-hot encoding, 3 channels per cell
-        self.net = nn.Sequential(
-            nn.Linear(in_size, 256),
+        self.conv = nn.Sequential(
+            nn.Conv2d(3, 32, kernel_size=3, padding=1),
+            nn.BatchNorm2d(32),
             nn.ReLU(),
+            nn.Conv2d(32, 64, kernel_size=3, padding=1),
+            nn.BatchNorm2d(64),
+            nn.ReLU(),
+        )
+        conv_out_size = 64 * board_rows * board_cols  # 64 × 5 × 5 = 1600
+
+        self.shared_fc = nn.Sequential(
+            nn.Linear(conv_out_size, 256),
+            nn.ReLU(),
+            nn.Dropout(0.1),
             nn.Linear(256, 128),
             nn.ReLU(),
-            nn.Linear(128, 64),
-            nn.ReLU(),
-            nn.Linear(64, out_size),
         )
 
+        # Dueling streams
+        self.value_stream     = nn.Linear(128, 1)
+        self.advantage_stream = nn.Linear(128, n_actions)
+
+        # Initialize weights
+        self.apply(_init_weights)
+
     def forward(self, x: torch.Tensor) -> torch.Tensor:
-        return self.net(x)
+        """Forward pass: (B, 3, R, C) → (B, n_actions) Q-values."""
+        features = self.conv(x)                       # (B, 64, R, C)
+        features = features.flatten(start_dim=1)      # (B, 64·R·C)
+        shared   = self.shared_fc(features)            # (B, 128)
+
+        value     = self.value_stream(shared)          # (B, 1)
+        advantage = self.advantage_stream(shared)      # (B, n_actions)
+
+        # Dueling aggregation: Q = V + (A − mean(A))
+        q = value + advantage - advantage.mean(dim=1, keepdim=True)
+        return q
 
 
 # ---------------------------------------------------------------------------
-# Helper: board state → PyTorch tensor
+# Helper: board state → PyTorch tensor (2-D spatial format for CNN)
 # ---------------------------------------------------------------------------
 
 def _board_to_tensor(state: np.ndarray) -> torch.Tensor:
     """
-    Convert a 2-D numpy board (rows × cols, values 0/1/2) to a 1-D float
-    tensor using one-hot encoding with 3 channels per cell.
-    Shape: (rows * cols * 3,)
+    One-hot encode a 2-D board (values 0/1/2) to a (3, R, C) float tensor.
+
+    Channels
+    --------
+    0 — empty cells
+    1 — current player pieces ("me", after canonicalization)
+    2 — opponent pieces
     """
     rows, cols = state.shape
-    encoded = np.zeros((rows, cols, 3), dtype=np.float32)
-    encoded[:, :, 0] = (state == 0).astype(np.float32)   # empty
-    encoded[:, :, 1] = (state == 1).astype(np.float32)   # player 1 (X)
-    encoded[:, :, 2] = (state == 2).astype(np.float32)   # player 2 (O)
-    return torch.tensor(encoded.flatten(), dtype=torch.float32)
+    encoded = np.zeros((3, rows, cols), dtype=np.float32)
+    encoded[0] = (state == 0).astype(np.float32)   # empty
+    encoded[1] = (state == 1).astype(np.float32)   # "me"
+    encoded[2] = (state == 2).astype(np.float32)   # opponent
+    return torch.tensor(encoded, dtype=torch.float32)
 
 
 def _canonicalize_state(state: np.ndarray, player: int) -> np.ndarray:
     """
     Encode the board from the current player's perspective.
 
-    Player 1 keeps the original encoding. For player 2, marks are swapped so the
-    current player is always represented by channel 1 and the opponent by channel 2.
+    Player 1 keeps the original encoding. For player 2, marks are swapped
+    so the current player is always represented by value 1 and the opponent
+    by value 2.  This lets a single network serve both sides.
     """
     if player == 1:
         return state
-
     canon = np.copy(state)
     canon[state == 1] = 2
     canon[state == 2] = 1
@@ -101,255 +156,148 @@ def _canonicalize_state(state: np.ndarray, player: int) -> np.ndarray:
 
 
 # ---------------------------------------------------------------------------
-# Strategy_VNeuro — Deep Q-Network (DQN)
+# Reward Shaping — intermediate reward signals
+# ---------------------------------------------------------------------------
+
+def compute_shaped_reward(game_obj, state_before: np.ndarray,
+                          state_after: np.ndarray, action,
+                          player: int) -> float:
+    """
+    Compute bonus reward signals beyond terminal ±1.
+
+    Analyses the board around the last move to detect:
+
+    Own threat creation
+    ~~~~~~~~~~~~~~~~~~~
+    +0.15  created a (win_n − 1)-in-a-row  (one move from winning)
+    +0.02  extended a (win_n − 2)-in-a-row  (building toward a threat)
+
+    Opponent blocking
+    ~~~~~~~~~~~~~~~~~
+    +0.20  blocked an opponent would-be win   (opponent had win_n − 1 + this cell)
+    +0.08  blocked a strong opponent threat   (opponent had win_n − 2 + this cell)
+
+    The total bonus is capped at 0.35 so it never overwhelms the
+    terminal ±1.0 reward.
+    """
+    row, col = action
+    rows = game_obj.num_of_rows
+    cols = game_obj.num_of_columns
+    win_n = game_obj.num_of_stones
+    opponent = 3 - player
+    bonus = 0.0
+
+    directions = [(0, 1), (1, 0), (1, 1), (1, -1)]   # H, V, \, /
+
+    # --- Bonus for creating lines of own pieces ---
+    for dr, dc in directions:
+        count = 1
+        r, c = row + dr, col + dc
+        while 0 <= r < rows and 0 <= c < cols and state_after[r, c] == player:
+            count += 1; r += dr; c += dc
+        r, c = row - dr, col - dc
+        while 0 <= r < rows and 0 <= c < cols and state_after[r, c] == player:
+            count += 1; r -= dr; c -= dc
+
+        if count == win_n - 1:        # e.g. 3-in-a-row for 4-to-win
+            bonus += 0.15
+        elif count == win_n - 2:      # e.g. 2-in-a-row
+            bonus += 0.02
+
+    # --- Bonus for blocking opponent threats ---
+    # "What if the opponent had played here instead?"
+    for dr, dc in directions:
+        count = 1                     # hypothetical opponent stone at (row, col)
+        r, c = row + dr, col + dc
+        while 0 <= r < rows and 0 <= c < cols and state_before[r, c] == opponent:
+            count += 1; r += dr; c += dc
+        r, c = row - dr, col - dc
+        while 0 <= r < rows and 0 <= c < cols and state_before[r, c] == opponent:
+            count += 1; r -= dr; c -= dc
+
+        if count >= win_n:            # blocked a would-be win
+            bonus += 0.20
+        elif count >= win_n - 1:      # blocked a strong threat
+            bonus += 0.08
+
+    return min(bonus, 0.35)
+
+
+# ---------------------------------------------------------------------------
+# Strategy_VNeuro — Double DQN with CNN + Dueling Architecture
 # ---------------------------------------------------------------------------
 
 class Strategy_VNeuro:
     """
-    Value-based neural strategy using Deep Q-Networks (DQN).
+    Value-based neural strategy using Double DQN with CNN + Dueling.
 
-    Key design decisions aligned with the concept report:
-      • Bellman equation for Q-target:  Q_target = r + γ · max_a' Q_target_net(s', a')
-      • Experience Replay buffer (deque) to break temporal correlations
-      • Separate target network updated every `target_update_freq` steps
-      • Adam optimizer + MSE loss
-      • Epsilon-greedy exploration, epsilon decays linearly over training
+    Key features aligned with the concept report:
+      • CNN extracts spatial features (rows, diagonals, threats)
+      • Dueling architecture separates position value from action advantage
+      • Double DQN eliminates Q-value overestimation bias:
+            a* = argmax_a' Q_online(s', a')
+            Q_target = r + γ · Q_target_net(s', a*)
+      • Large experience replay buffer for decorrelated training
+      • Slow epsilon decay for thorough exploration
+      • Huber loss (SmoothL1) for robust gradient updates
+
+    Hyperparameters (tuned for 5×5, 4-in-a-row)
+    --------------------------------------------
+    GAMMA            0.99    long-horizon strategic planning
+    LR               5e-4    careful learning rate
+    BATCH_SIZE       128     stable gradient estimates
+    REPLAY_CAPACITY  100 000 large experience buffer
+    EPSILON_DECAY    0.99995 slow exploration decay
+    TARGET_UPDATE    200     frequent target network syncs
     """
 
-    # Public hyperparameters — can be adjusted before training
-    GAMMA            = 0.95        # discount factor
-    LR               = 1e-3        # Adam learning rate
-    BATCH_SIZE       = 64          # mini-batch size from replay buffer
-    REPLAY_CAPACITY  = 10_000      # max experiences in replay buffer
-    EPSILON_START    = 1.0         # initial exploration rate
-    EPSILON_END      = 0.05        # minimum exploration rate
-    EPSILON_DECAY    = 0.9995      # multiplicative decay per training step
-    TARGET_UPDATE_FREQ = 500       # steps between target network syncs
-
-    def __init__(self, game_obj):
-        self.game_obj   = game_obj
-        rows  = game_obj.num_of_rows
-        cols  = game_obj.num_of_columns
-        n_actions = rows * cols                # max possible actions = all cells
-
-        # Online network (updated every step) and target network (updated slowly)
-        self.online_net = _MLPNet(rows, cols, n_actions)
-        self.target_net = _MLPNet(rows, cols, n_actions)
-        self.target_net.load_state_dict(self.online_net.state_dict())
-        self.target_net.eval()
-
-        self.optimizer   = optim.Adam(self.online_net.parameters(), lr=self.LR)
-        self.loss_fn     = nn.MSELoss()
-
-        # Experience Replay buffer: stores (s, a_idx, r, s', done) tuples
-        self.replay_buffer = deque(maxlen=self.REPLAY_CAPACITY)
-
-        self.epsilon     = self.EPSILON_START
-        self._step       = 0          # global training step counter
-        self._last_loss  = 0.0        # for logging
-
-        # Board dimensions stored for convenience
-        self._rows = rows
-        self._cols = cols
-
-    def _valid_flat_indices(self, state: np.ndarray, player: int):
-        actions = self.game_obj.actions(state, player)
-        return [r * self._cols + c for r, c in actions]
-
-    # ------------------------------------------------------------------
-    # Public interface (matches Strategy_Qdict)
-    # ------------------------------------------------------------------
-
-    def choose_action(self, state: np.ndarray, player: int):
-        """
-        Epsilon-greedy action selection over *valid* actions only.
-
-        Returns (action_no, q_value)  — action_no is the index into the
-        list returned by game_obj.actions(state, player).
-        """
-        valid_actions = self.game_obj.actions(state, player)
-        if len(valid_actions) == 0:
-            return None, 0.0
-
-        # Build a mask: which flat cell indices are valid moves?
-        valid_flat_indices = [r * self._cols + c for r, c in valid_actions]
-        canonical_state = _canonicalize_state(state, player)
-
-        if random.random() < self.epsilon:
-            # Random exploration
-            chosen_list_idx = random.randint(0, len(valid_actions) - 1)
-        else:
-            # Greedy: pick the valid action with the highest Q-value
-            self.online_net.eval()
-            with torch.no_grad():
-                s_tensor = _board_to_tensor(canonical_state).unsqueeze(0)
-                q_all = self.online_net(s_tensor).squeeze(0)
-
-            masked_q = q_all.clone()
-            all_flat = set(range(self._rows * self._cols))
-            invalid = all_flat - set(valid_flat_indices)
-            for idx in invalid:
-                masked_q[idx] = -1e9
-            best_flat = int(torch.argmax(masked_q).item())
-
-            chosen_list_idx = valid_flat_indices.index(best_flat)
-
-        chosen_flat = valid_flat_indices[chosen_list_idx]
-        self.online_net.eval()
-        with torch.no_grad():
-            q_val = self.online_net(
-                _board_to_tensor(canonical_state).unsqueeze(0)
-            ).squeeze(0)[chosen_flat].item()
-
-        return chosen_list_idx, q_val
-
-    def set_experience(self, state: np.ndarray, action_list_idx: int,
-                       reward: float, state_next: np.ndarray,
-                       done: bool = False, player: int = 1):
-        """
-        Push one (s, a, r, s', done) transition to the replay buffer.
-        `action_list_idx` is the index into game_obj.actions(state, player).
-        We store the *flat* cell index so we don't need the action list later.
-        """
-        valid_actions = self.game_obj.actions(state, player)
-        if action_list_idx is None or action_list_idx >= len(valid_actions):
-            return
-        row, col  = valid_actions[action_list_idx]
-        flat_idx  = row * self._cols + col
-        next_valid = torch.zeros(self._rows * self._cols, dtype=torch.bool)
-        for idx in self._valid_flat_indices(state_next, player):
-            next_valid[idx] = True
-
-        self.replay_buffer.append(
-            (
-                _board_to_tensor(_canonicalize_state(state, player)),
-                flat_idx,
-                float(reward),
-                _board_to_tensor(_canonicalize_state(state_next, player)),
-                done,
-                next_valid,
-            )
-        )
-
-    def train_step(self) -> float:
-        """
-        Sample a mini-batch from the replay buffer and perform one gradient
-        descent step using the Bellman equation:
-
-            Q_target(s, a) = r  + γ · max_{a'} Q_target_net(s', a')   [non-terminal]
-            Q_target(s, a) = r                                          [terminal]
-
-        Returns the scalar loss value.
-        """
-        if len(self.replay_buffer) < self.BATCH_SIZE:
-            return 0.0
-
-        batch = random.sample(self.replay_buffer, self.BATCH_SIZE)
-        s_b, a_b, r_b, sn_b, done_b, next_mask_b = zip(*batch)
-
-        s_batch   = torch.stack(s_b)                          # (B, in_size)
-        a_batch   = torch.tensor(a_b, dtype=torch.long)       # (B,)
-        r_batch   = torch.tensor(r_b, dtype=torch.float32)    # (B,)
-        sn_batch  = torch.stack(sn_b)                         # (B, in_size)
-        done_batch = torch.tensor(done_b, dtype=torch.float32)# (B,)
-        next_mask_batch = torch.stack(next_mask_b)            # (B, n_actions)
-
-        self.online_net.train()
-        # Q-values for chosen actions from online network
-        q_pred = self.online_net(s_batch).gather(1, a_batch.unsqueeze(1)).squeeze(1)  # (B,)
-
-        # Bellman target using target network (no grad)
-        with torch.no_grad():
-            q_next_all = self.target_net(sn_batch)
-            masked_next = q_next_all.masked_fill(~next_mask_batch, -1e9)
-            q_next = masked_next.max(dim=1).values
-            q_next = torch.where(next_mask_batch.any(dim=1), q_next, torch.zeros_like(q_next))
-            q_target = r_batch + self.GAMMA * q_next * (1.0 - done_batch)
-
-        loss = self.loss_fn(q_pred, q_target)
-
-        self.optimizer.zero_grad()
-        loss.backward()
-        # Gradient clipping for stability
-        nn.utils.clip_grad_norm_(self.online_net.parameters(), max_norm=1.0)
-        self.optimizer.step()
-
-        self._step += 1
-        self._last_loss = loss.item()
-
-        # Decay epsilon
-        if self.epsilon > self.EPSILON_END:
-            self.epsilon *= self.EPSILON_DECAY
-            self.epsilon  = max(self.epsilon, self.EPSILON_END)
-
-        # Periodically sync target network
-        if self._step % self.TARGET_UPDATE_FREQ == 0:
-            self.target_net.load_state_dict(self.online_net.state_dict())
-
-        return self._last_loss
-
-    def to_file(self, filename: str):
-        torch.save({
-            'online_state_dict' : self.online_net.state_dict(),
-            'target_state_dict' : self.target_net.state_dict(),
-            'optimizer_state'   : self.optimizer.state_dict(),
-            'epsilon'           : self.epsilon,
-            'step'              : self._step,
-        }, filename)
-        print(f"[VNeuro] Model saved -> {filename}")
-
-    def from_file(self, filename: str):
-        ckpt = torch.load(filename, weights_only=True)
-        self.online_net.load_state_dict(ckpt['online_state_dict'])
-        self.target_net.load_state_dict(ckpt['target_state_dict'])
-        self.optimizer.load_state_dict(ckpt['optimizer_state'])
-        self.epsilon = ckpt['epsilon']
-        self._step   = ckpt['step']
-        print(f"[VNeuro] Model loaded <- {filename}  (step={self._step}, eps={self.epsilon:.4f})")
-
-    # Compatibility shim so board_game_test() can call it without crash
-    def get_Qtable(self, state, player):
-        n = len(self.game_obj.actions(state, player))
-        return np.zeros(n, dtype=float)
-
-
-# ---------------------------------------------------------------------------
-# Strategy_PolicyNeuro — Policy Gradient (REINFORCE)
-# ---------------------------------------------------------------------------
-
-class Strategy_PolicyNeuro:
-    """
-    Policy-based neural strategy using the REINFORCE algorithm (Monte-Carlo
-    Policy Gradient).
-
-    Key design decisions aligned with the concept report:
-      • The network outputs a probability distribution over all board cells
-        (softmax). Invalid cells are masked to zero before normalising.
-      • Trajectories (state, action, reward) are collected for a full episode,
-        then the policy gradient update is performed using the discounted return
-        G_t = Σ_{k≥t} γ^{k-t} · r_k  (Monte-Carlo return).
-      • Adam optimizer, cross-entropy-style loss (log-probability weighted by return).
-      • Entropy bonus to encourage exploration instead of ε-greedy.
-    """
-
-    GAMMA         = 0.95
-    LR            = 5e-4
-    ENTROPY_COEF  = 0.01   # encourages exploration
+    # --- Hyperparameters ---
+    GAMMA              = 0.99
+    LR                 = 5e-4
+    BATCH_SIZE         = 128
+    REPLAY_CAPACITY    = 100_000
+    EPSILON_START      = 1.0
+    EPSILON_END        = 0.02
+    EPSILON_DECAY      = 0.99995
+    TARGET_UPDATE_FREQ = 200
 
     def __init__(self, game_obj):
         self.game_obj = game_obj
-        rows = game_obj.num_of_rows
-        cols = game_obj.num_of_columns
-        n_actions = rows * cols
+        rows  = game_obj.num_of_rows
+        cols  = game_obj.num_of_columns
+        n_act = rows * cols                          # 25 for 5×5
 
-        self.net       = _MLPNet(rows, cols, n_actions)
-        self.optimizer = optim.Adam(self.net.parameters(), lr=self.LR)
+        # Online network (updated every step) and target network (synced slowly)
+        self.online_net = _ConvDuelingNet(rows, cols, n_act)
+        self.target_net = _ConvDuelingNet(rows, cols, n_act)
+        self.target_net.load_state_dict(self.online_net.state_dict())
+        self.target_net.eval()
 
-        self._rows = rows
-        self._cols = cols
+        self.optimizer = optim.Adam(self.online_net.parameters(), lr=self.LR)
+        self.loss_fn   = nn.SmoothL1Loss()           # Huber loss
 
-        # Episode trajectory buffer: list of (log_prob, entropy, reward)
-        self._trajectory: list = []
+        # Experience Replay buffer: (s, a_flat, r, s', done, next_valid_mask)
+        self.replay_buffer = deque(maxlen=self.REPLAY_CAPACITY)
+
+        self.epsilon    = self.EPSILON_START
+        self._step      = 0                          # global training step counter
+        self._last_loss = 0.0
+        self._rows      = rows
+        self._cols      = cols
+
+    # ------------------------------------------------------------------
+    # Internal helpers
+    # ------------------------------------------------------------------
+
+    def _valid_flat_indices(self, state: np.ndarray, player: int):
+        """Return flat cell indices for all valid moves."""
+        return [r * self._cols + c
+                for r, c in self.game_obj.actions(state, player)]
+
+    def set_learning_rate(self, lr: float):
+        """Update the optimizer learning rate (used between curriculum phases)."""
+        for pg in self.optimizer.param_groups:
+            pg['lr'] = lr
 
     # ------------------------------------------------------------------
     # Public interface
@@ -357,125 +305,169 @@ class Strategy_PolicyNeuro:
 
     def choose_action(self, state: np.ndarray, player: int):
         """
-        Sample an action from the softmax policy, masking invalid moves.
-        Returns (action_list_idx, probability).
+        Epsilon-greedy action selection over *valid* actions only.
+
+        Returns
+        -------
+        (action_list_idx, q_value)
+            action_list_idx is the index into game_obj.actions(state, player).
+            q_value is the estimated Q-value for the chosen action.
         """
         valid_actions = self.game_obj.actions(state, player)
-        if len(valid_actions) == 0:
+        if not valid_actions:
             return None, 0.0
 
         valid_flat = [r * self._cols + c for r, c in valid_actions]
-        canonical_state = _canonicalize_state(state, player)
+        canon = _canonicalize_state(state, player)
 
-        self.net.eval()
-        s_tensor = _board_to_tensor(canonical_state).unsqueeze(0)
+        # Forward pass (single inference for both exploration and exploitation)
+        self.online_net.eval()
         with torch.no_grad():
-            logits = self.net(s_tensor).squeeze(0)   # (n_actions,)
+            q_all = self.online_net(
+                _board_to_tensor(canon).unsqueeze(0)     # (1, 3, R, C)
+            ).squeeze(0)                                  # (n_act,)
 
-        # Mask invalid actions
-        mask = torch.full((self._rows * self._cols,), -1e9)
-        for idx in valid_flat:
-            mask[idx] = 0.0
-        masked_logits = logits + mask
+        if random.random() < self.epsilon:
+            # Random exploration
+            idx = random.randint(0, len(valid_actions) - 1)
+        else:
+            # Greedy: pick valid action with the highest Q-value
+            masked = q_all.clone()
+            for f in set(range(self._rows * self._cols)) - set(valid_flat):
+                masked[f] = -1e9
+            best_flat = int(torch.argmax(masked).item())
+            idx = valid_flat.index(best_flat)
 
-        probs = torch.softmax(masked_logits, dim=0)
+        return idx, q_all[valid_flat[idx]].item()
 
-        # The board is canonicalized, so greedy inference is always argmax.
-        best_flat = int(torch.argmax(probs).item())
-
-        chosen_list_idx = valid_flat.index(best_flat)
-        return chosen_list_idx, probs[best_flat].item()
-
-    def choose_action_train(self, state: np.ndarray, player: int):
+    def set_experience(self, state: np.ndarray, action_list_idx: int,
+                       reward: float, state_next: np.ndarray,
+                       done: bool = False, player: int = 1):
         """
-        Sample action stochastically during training; stores log_prob for
-        the gradient update. Returns (action_list_idx, log_prob_tensor).
+        Push one (s, a, r, s', done) transition into the replay buffer.
+
+        ``action_list_idx`` is the index into game_obj.actions(state, player).
+        Internally we store the *flat* cell index so the action list is not
+        needed during training.
         """
         valid_actions = self.game_obj.actions(state, player)
-        if len(valid_actions) == 0:
-            return None, None, None
+        if action_list_idx is None or action_list_idx >= len(valid_actions):
+            return
+        row, col = valid_actions[action_list_idx]
+        flat_idx = row * self._cols + col
 
-        valid_flat = [r * self._cols + c for r, c in valid_actions]
-        canonical_state = _canonicalize_state(state, player)
+        # Mask of valid next-state actions (for Q-value masking during training)
+        next_valid = torch.zeros(self._rows * self._cols, dtype=torch.bool)
+        for f in self._valid_flat_indices(state_next, player):
+            next_valid[f] = True
 
-        self.net.train()
-        s_tensor = _board_to_tensor(canonical_state).unsqueeze(0)
-        logits   = self.net(s_tensor).squeeze(0)
+        self.replay_buffer.append((
+            _board_to_tensor(_canonicalize_state(state, player)),
+            flat_idx,
+            float(reward),
+            _board_to_tensor(_canonicalize_state(state_next, player)),
+            done,
+            next_valid,
+        ))
 
-        mask = torch.full((self._rows * self._cols,), -1e9)
-        for idx in valid_flat:
-            mask[idx] = 0.0
-        masked_logits = logits + mask
-        probs         = torch.softmax(masked_logits, dim=0)
-
-        # Entropy bonus (only over valid actions)
-        valid_probs = probs[valid_flat]
-        entropy     = -(valid_probs * (valid_probs + 1e-8).log()).sum()
-
-        dist         = torch.distributions.Categorical(probs=probs[valid_flat])
-        sampled_idx  = dist.sample().item()       # index within valid_flat
-        log_prob     = dist.log_prob(torch.tensor(sampled_idx))
-
-        return sampled_idx, log_prob, entropy
-
-    def push_transition(self, log_prob, entropy, reward: float):
-        """Called once per step during training to accumulate the trajectory."""
-        if log_prob is not None:
-            self._trajectory.append((log_prob, entropy, reward))
-
-    def finish_episode(self) -> float:
+    def train_step(self) -> float:
         """
-        Perform the REINFORCE gradient update after one complete episode.
-        Returns scalar loss.
+        One Double-DQN gradient step from a mini-batch.
+
+        Double DQN update rule
+        ~~~~~~~~~~~~~~~~~~~~~~
+        1. Online network selects the best next action:
+               a* = argmax_a' Q_online(s', a')
+        2. Target network evaluates that action:
+               Q_target = r + γ · Q_target_net(s', a*)  [non-terminal]
+               Q_target = r                              [terminal]
+        3. Loss = Huber(Q_online(s, a), Q_target)
+
+        Returns the scalar loss value.
         """
-        if len(self._trajectory) == 0:
+        if len(self.replay_buffer) < self.BATCH_SIZE:
             return 0.0
 
-        # Compute discounted returns (Monte-Carlo)
-        returns = []
-        G = 0.0
-        for _, _, r in reversed(self._trajectory):
-            G = r + self.GAMMA * G
-            returns.insert(0, G)
+        batch = random.sample(self.replay_buffer, self.BATCH_SIZE)
+        s_b, a_b, r_b, sn_b, d_b, nm_b = zip(*batch)
 
-        returns_t = torch.tensor(returns, dtype=torch.float32)
-        # Normalise returns for training stability
-        if returns_t.std() > 1e-6:
-            returns_t = (returns_t - returns_t.mean()) / (returns_t.std() + 1e-8)
+        s_t   = torch.stack(s_b)                               # (B, 3, R, C)
+        a_t   = torch.tensor(a_b,  dtype=torch.long)           # (B,)
+        r_t   = torch.tensor(r_b,  dtype=torch.float32)        # (B,)
+        sn_t  = torch.stack(sn_b)                               # (B, 3, R, C)
+        d_t   = torch.tensor(d_b,  dtype=torch.float32)        # (B,)
+        nm_t  = torch.stack(nm_b)                               # (B, n_act)
 
-        policy_loss = []
-        entropy_loss = []
-        for (log_prob, entropy, _), G_t in zip(self._trajectory, returns_t):
-            policy_loss.append(-log_prob * G_t)
-            entropy_loss.append(-self.ENTROPY_COEF * entropy)
+        # ---- Predicted Q for chosen actions ----
+        self.online_net.train()
+        q_pred = self.online_net(s_t).gather(
+            1, a_t.unsqueeze(1)
+        ).squeeze(1)                                           # (B,)
 
-        loss = torch.stack(policy_loss).sum() + torch.stack(entropy_loss).sum()
+        # ---- Double DQN target ----
+        with torch.no_grad():
+            # Online net selects best next action (eval mode for determinism)
+            self.online_net.eval()
+            q_online_next = self.online_net(sn_t)
+            masked_online = q_online_next.masked_fill(~nm_t, -1e9)
+            best_next_a   = masked_online.argmax(dim=1)        # (B,)
+            self.online_net.train()
+
+            # Target net evaluates the selected action
+            q_target_next = self.target_net(sn_t)
+            q_next = q_target_next.gather(
+                1, best_next_a.unsqueeze(1)
+            ).squeeze(1)                                       # (B,)
+
+            # Zero out Q-next for terminal states or states with no valid moves
+            q_next = torch.where(
+                nm_t.any(dim=1), q_next, torch.zeros_like(q_next)
+            )
+            target = r_t + self.GAMMA * q_next * (1.0 - d_t)
+
+        loss = self.loss_fn(q_pred, target)
 
         self.optimizer.zero_grad()
         loss.backward()
-        nn.utils.clip_grad_norm_(self.net.parameters(), max_norm=1.0)
+        nn.utils.clip_grad_norm_(self.online_net.parameters(), max_norm=1.0)
         self.optimizer.step()
 
-        self._trajectory.clear()
-        return loss.item()
+        self._step     += 1
+        self._last_loss = loss.item()
 
-    def set_experience(self, state, action, reward, state_next, done=False, player=1):
-        """Compatibility stub — PolicyNeuro uses push_transition instead."""
-        pass
+        # Decay epsilon
+        if self.epsilon > self.EPSILON_END:
+            self.epsilon = max(self.epsilon * self.EPSILON_DECAY,
+                               self.EPSILON_END)
+
+        # Periodically sync target network
+        if self._step % self.TARGET_UPDATE_FREQ == 0:
+            self.target_net.load_state_dict(self.online_net.state_dict())
+
+        return self._last_loss
+
+    # ------------------------------------------------------------------
+    # Save / Load
+    # ------------------------------------------------------------------
 
     def to_file(self, filename: str):
+        """Serialize model, optimizer, and training state to disk."""
         torch.save({
-            'net_state_dict'  : self.net.state_dict(),
-            'optimizer_state' : self.optimizer.state_dict(),
+            'online_state_dict': self.online_net.state_dict(),
+            'target_state_dict': self.target_net.state_dict(),
+            'optimizer_state':   self.optimizer.state_dict(),
+            'epsilon':           self.epsilon,
+            'step':              self._step,
         }, filename)
-        print(f"[PolicyNeuro] Model saved -> {filename}")
+        print(f"[VNeuro] Model saved -> {filename}")
 
     def from_file(self, filename: str):
-        ckpt = torch.load(filename, weights_only=True)
-        self.net.load_state_dict(ckpt['net_state_dict'])
+        """Load a previously saved checkpoint."""
+        ckpt = torch.load(filename, weights_only=False)
+        self.online_net.load_state_dict(ckpt['online_state_dict'])
+        self.target_net.load_state_dict(ckpt['target_state_dict'])
         self.optimizer.load_state_dict(ckpt['optimizer_state'])
-        print(f"[PolicyNeuro] Model loaded <- {filename}")
-
-    def get_Qtable(self, state, player):
-        n = len(self.game_obj.actions(state, player))
-        return np.zeros(n, dtype=float)
+        self.epsilon = ckpt['epsilon']
+        self._step   = ckpt['step']
+        print(f"[VNeuro] Model loaded <- {filename}  "
+              f"(step={self._step}, eps={self.epsilon:.4f})")

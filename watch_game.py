@@ -1,14 +1,12 @@
 """
 watch_game.py
 =============
-Egitilmis DQN ajanini gorselde izle veya karsisindan oyna.
+Watch visually or play against the trained DQN agent.
 
-Kullanim:
-  python tictac_neuro/watch_game.py              # DQN vs Random izle
-  python tictac_neuro/watch_game.py --mode human # Sen (O) vs DQN (X)
-  python tictac_neuro/watch_game.py --mode ai    # DQN vs Random  (varsayilan)
-  python tictac_neuro/watch_game.py --algo policy  # PolicyNeuro kullan
-  python tictac_neuro/watch_game.py --speed 0.5  # hamle arasi bekleme suresi (sn)
+Usage:
+  python -m tictac_neuro.watch_game              # Watch DQN vs Random
+  python -m tictac_neuro.watch_game --mode human  # You (O) vs DQN (X)
+  python -m tictac_neuro.watch_game --speed 0.5   # waiting time between moves
 """
 
 import sys
@@ -28,14 +26,11 @@ from pygame.locals import QUIT, KEYDOWN, K_BACKSPACE, MOUSEBUTTONDOWN
 
 import board_games_fun as bfun
 import board_graphical_interface as bgra
-from tictac_neuro.neural_strategies import Strategy_VNeuro, Strategy_PolicyNeuro
+from tictac_neuro.neural_strategies import Strategy_VNeuro
 
-# Model dosyalari
-MODELS_DIR        = os.path.join(_HERE, 'models')
-MODEL_VNEURO     = os.path.join(MODELS_DIR, 'strategy_vneuro_5x5.pt')
-MODEL_POLICY     = os.path.join(MODELS_DIR, 'strategy_policy_5x5.pt')
-MODEL_SELFPLAY_X = os.path.join(MODELS_DIR, 'strategy_selfplay_x_5x5.pt')
-MODEL_SELFPLAY_O = os.path.join(MODELS_DIR, 'strategy_selfplay_o_5x5.pt')
+# Model file
+MODELS_DIR = os.path.join(_HERE, 'models')
+MODEL_DQN  = os.path.join(MODELS_DIR, 'strategy_dqn_5x5.pt')
 
 
 class _RandomStrategy:
@@ -49,10 +44,10 @@ class _RandomStrategy:
 
 
 def run_ai_vs_random(game, strategy, interface, speed):
-    """DQN / Policy ajanini Random'a karsi gorselde oynat (siz izleyerek seyrediyorsunuz)."""
+    """Watch DQN agent play against Random visually."""
     random_strat = _RandomStrategy(game)
 
-    # Disable exploration for visual evaluation.
+    # Disable exploration for visual evaluation
     if isinstance(strategy, Strategy_VNeuro):
         strategy.epsilon = 0.0
 
@@ -72,7 +67,6 @@ def run_ai_vs_random(game, strategy, interface, speed):
                               f"Game {game_count} | X=DQN  O=Random | Speed={speed}s")
 
         while not done:
-            # --- pygame quit eventi ---
             for event in pg.event.get():
                 if event.type == QUIT:
                     pg.quit(); sys.exit()
@@ -100,23 +94,23 @@ def run_ai_vs_random(game, strategy, interface, speed):
 
             who_next = 3 - player
             interface.draw_status(who_next, winner,
-                f"Game {game_count} | X=DQN  O=Random | ESC/BSP=cikis")
+                f"Game {game_count} | X=DQN  O=Random | ESC/BSP=exit")
             pg.display.update()
 
             time.sleep(speed)
             player = 3 - player
 
         if running:
-            time.sleep(1.5)  # oyun bitmeden sonra kisa bekleme
+            time.sleep(1.5)
 
 
 def run_human_vs_ai(game, strategy, interface):
-    """Sen (O taslari) vs DQN ajanina (X taslari) karsi oyna."""
+    """Play against DQN agent (X) as human (O)."""
     if isinstance(strategy, Strategy_VNeuro):
         strategy.epsilon = 0.0
 
-    human_player = 2   # insan O oynar
-    ai_player    = 1   # DQN X oynar
+    human_player = 2
+    ai_player    = 1
 
     running = True
     game_count = 0
@@ -131,7 +125,7 @@ def run_human_vs_ai(game, strategy, interface):
 
         interface.graphical_board_initiating()
         interface.draw_status(player, None,
-                              f"Game {game_count} | X=DQN  O=SEN | Tikla hamle yap")
+                              f"Game {game_count} | X=DQN  O=YOU | Click to play")
 
         while not done:
             for event in pg.event.get():
@@ -142,18 +136,17 @@ def run_human_vs_ai(game, strategy, interface):
             actions  = game.actions(state, player)
 
             if player == ai_player:
-                # AI move with a small delay so the board remains readable.
                 time.sleep(0.4)
                 idx, _ = strategy.choose_action(state, player)
                 if idx is None:
                     done = True; break
-                state, reward = game.next_state_and_reward(player, state, actions[idx])
+                state, reward = game.next_state_and_reward(
+                    player, state, actions[idx])
                 interface.drawXO(actions[idx][0], actions[idx][1], player)
 
             else:
-                # Wait for the human move.
                 interface.draw_status(player, None,
-                    f"Game {game_count} | SENIN SIRAN (O) - tahtaya tikla")
+                    f"Game {game_count} | YOUR TURN (O) - click on board")
                 chosen = False
                 while not chosen:
                     for event in pg.event.get():
@@ -161,13 +154,15 @@ def run_human_vs_ai(game, strategy, interface):
                             pg.quit(); sys.exit()
                         if event.type == MOUSEBUTTONDOWN:
                             row, col = interface.user_click()
-                            if row is not None and col is not None and [row, col] in actions:
+                            if row is not None and col is not None \
+                                    and [row, col] in actions:
                                 for i, a in enumerate(actions):
                                     if a == [row, col]:
                                         idx = i; break
                                 state, reward = game.next_state_and_reward(
                                     player, state, actions[idx])
-                                interface.drawXO(actions[idx][0], actions[idx][1], player)
+                                interface.drawXO(
+                                    actions[idx][0], actions[idx][1], player)
                                 chosen = True
 
             if game.end_of_game(reward, step, state, idx):
@@ -179,7 +174,7 @@ def run_human_vs_ai(game, strategy, interface):
 
             who_next = 3 - player
             interface.draw_status(who_next, winner,
-                f"Game {game_count} | X=DQN  O=SEN | ESC/kapat=cikis")
+                f"Game {game_count} | X=DQN  O=YOU | Close=exit")
             pg.display.update()
             player = 3 - player
 
@@ -188,64 +183,44 @@ def run_human_vs_ai(game, strategy, interface):
 
 
 def main():
-    parser = argparse.ArgumentParser(description='Extended Tic-Tac-Toe Gorsel Oyun')
-    parser.add_argument('--mode',  choices=['ai', 'human'], default='ai',
-                        help='ai: DQN vs Random izle | human: Sen vs DQN oyna')
-    parser.add_argument('--model', choices=['dqn', 'policy', 'selfplay'], default='dqn',
-                        help='Hangi egitilmis model kullanilsin (varsayilan: dqn)')
+    parser = argparse.ArgumentParser(
+        description='Extended Tic-Tac-Toe — Play or Watch')
+    parser.add_argument('--mode', choices=['ai', 'human'], default='ai',
+                        help='ai: watch DQN vs Random | human: play vs DQN')
     parser.add_argument('--speed', type=float, default=0.6,
-                        help='AI vs Random modda hamle arasi bekleme suresi sn (varsayilan: 0.6)')
+                        help='Delay between AI moves in seconds (default: 0.6)')
+    parser.add_argument('--model', type=str, default=MODEL_DQN,
+                        help='Path to model checkpoint')
     args = parser.parse_args()
 
-    # --- Oyun ortami ---
+    # --- Game environment ---
     game = bfun.Tictac_general(5, 5, 4, False)
 
-    # --- Modeli yukle ---
-    if args.model == 'dqn':
-        strategy = Strategy_VNeuro(game)
-        if os.path.exists(MODEL_VNEURO):
-            strategy.from_file(MODEL_VNEURO)
-            print(f"[OK] DQN modeli yuklendi: {MODEL_VNEURO}")
-        else:
-            print(f"[WARN] Model bulunamadi, rastgele agirliklar kullaniliyor.")
-    elif args.model == 'selfplay':
-        strategy = Strategy_VNeuro(game)
-        if os.path.exists(MODEL_SELFPLAY_X):
-            strategy.from_file(MODEL_SELFPLAY_X)
-            print(f"[OK] Self-Play modeli yuklendi: {MODEL_SELFPLAY_X}")
-        else:
-            print(f"[WARN] Self-play model bulunamadi ({MODEL_SELFPLAY_X}).")
-            print(f"       Once egitim yapmaniz gerekiyor:")
-            print(f"       python -m tictac_neuro.run_experiment --selfplay --algo dqn")
-            # Fallback: normal DQN
-            if os.path.exists(MODEL_VNEURO):
-                strategy.from_file(MODEL_VNEURO)
-                print(f"[FALLBACK] Normal DQN modeli yuklendi.")
-    else:  # policy
-        strategy = Strategy_PolicyNeuro(game)
-        if os.path.exists(MODEL_POLICY):
-            strategy.from_file(MODEL_POLICY)
-            print(f"[OK] PolicyNeuro modeli yuklendi: {MODEL_POLICY}")
-        else:
-            print(f"[WARN] Model bulunamadi, rastgele agirliklar kullaniliyor.")
+    # --- Load model ---
+    strategy = Strategy_VNeuro(game)
+    if os.path.exists(args.model):
+        strategy.from_file(args.model)
+        print(f"[OK] DQN model loaded: {args.model}")
+    else:
+        print(f"[WARN] Model not found at {args.model}, using random weights.")
+        print(f"       Train first: python -m tictac_neuro.run_experiment")
 
-    # --- Gorsel arayuz ---
-    os.chdir(_PARENT)   # PNG dosyalari icin calisma dizinini PROJE klasorune al
+    # --- Graphical interface ---
+    os.chdir(_PARENT)
     interface = bgra.Interface_Tictac_general(game)
 
     print()
     print("=" * 55)
-    model_label = "SelfPlay-DQN" if args.model == 'selfplay' else ("DQN" if args.model == 'dqn' else "PolicyNeuro")
     if args.mode == 'ai':
-        print(f"  MOD: {model_label} Ajani (X) vs Rastgele Ajan (O)")
-        print("  Hamle arasi bekleme:", args.speed, "saniye")
-        print("  Cikis icin: pencereyi kapat veya BACKSPACE")
+        print(f"  MODE: DQN Agent (X) vs Random Agent (O)")
+        print("  Wait between moves:", args.speed, "seconds")
+        print("  To exit: close window or BACKSPACE")
         print("=" * 55)
         run_ai_vs_random(game, strategy, interface, args.speed)
     else:
-        print(f"  MOD: Sen (O) vs {model_label} Ajani (X)")
-        print("  Hamle yapmak icin tahtadaki kareye TIKLA")
-        print("  Cikis icin pencereyi kapat")
+        print(f"  MODE: You (O) vs DQN Agent (X)")
+        print("  CLICK on a square on the board to make a move")
+        print("  Close window to exit")
         print("=" * 55)
         run_human_vs_ai(game, strategy, interface)
 
