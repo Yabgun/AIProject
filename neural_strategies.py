@@ -353,7 +353,7 @@ class Strategy_VNeuro:
             pg['lr'] = lr
 
     # ------------------------------------------------------------------
-    # Tactical helpers — rule-based win/block detection
+    # Tactical helpers — rule-based win/block/fork detection
     # ------------------------------------------------------------------
 
     def _would_win(self, state: np.ndarray, row: int, col: int,
@@ -379,17 +379,32 @@ class Strategy_VNeuro:
                 return True
         return False
 
+    def _count_winning_cells(self, state: np.ndarray, who: int) -> int:
+        """
+        Count how many empty cells would be an instant win for `who`.
+
+        Used by fork detection: if a move creates 2+ winning cells,
+        the opponent can only block one → guaranteed win next turn.
+        """
+        count = 0
+        for r in range(self._rows):
+            for c in range(self._cols):
+                if state[r, c] == 0 and self._would_win(state, r, c, who):
+                    count += 1
+        return count
+
     def _find_tactical_move(self, state: np.ndarray, player: int,
                             valid_actions: list):
         """
-        Rule-based tactical override for immediate win/block detection.
+        Rule-based tactical override with 4-level priority.
 
-        Priority 1 — Win:   If any move wins the game, take it.
-        Priority 2 — Block: If the opponent would win next turn, block it.
+        Priority 1 — Win:        Take an immediate winning move.
+        Priority 2 — Block:      Block the opponent's winning move.
+        Priority 3 — Fork:       Create 2+ winning threats at once
+                                 (opponent can only block one → we win).
+        Priority 4 — Block fork: Prevent the opponent from creating a fork.
 
         Returns the action-list index, or None if no tactical move found.
-        This ensures the bot never misses a 1-move win or lets the
-        opponent win when a block is available.
         """
         opponent = 3 - player
 
@@ -403,6 +418,32 @@ class Strategy_VNeuro:
             if self._would_win(state, r, c, opponent):
                 return i
 
+        # Priority 3: Create a fork (2+ simultaneous winning threats)
+        best_fork_idx = None
+        best_threats = 0
+        for i, (r, c) in enumerate(valid_actions):
+            test = np.copy(state)
+            test[r, c] = player
+            threats = self._count_winning_cells(test, player)
+            if threats >= 2 and threats > best_threats:
+                best_threats = threats
+                best_fork_idx = i
+        if best_fork_idx is not None:
+            return best_fork_idx
+
+        # Priority 4: Block opponent's fork
+        best_block_idx = None
+        best_opp_threats = 0
+        for i, (r, c) in enumerate(valid_actions):
+            test = np.copy(state)
+            test[r, c] = opponent
+            threats = self._count_winning_cells(test, opponent)
+            if threats >= 2 and threats > best_opp_threats:
+                best_opp_threats = threats
+                best_block_idx = i
+        if best_block_idx is not None:
+            return best_block_idx
+
         return None
 
     # ------------------------------------------------------------------
@@ -415,7 +456,9 @@ class Strategy_VNeuro:
 
         1. If a winning move exists       → take it  (rule-based)
         2. If opponent is about to win    → block it (rule-based)
-        3. Otherwise                      → epsilon-greedy DQN
+        3. If a fork (2+ threats) exists  → take it  (rule-based)
+        4. If opponent can fork           → block it (rule-based)
+        5. Otherwise                      → epsilon-greedy DQN
 
         Returns
         -------
